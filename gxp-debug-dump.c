@@ -21,11 +21,13 @@
 #include "gxp-doorbell.h"
 #include "gxp-internal.h"
 #include "gxp-lpm.h"
-#include "gxp-tmp.h"
 
 #define GXP_COREDUMP_PENDING 0xF
 #define KERNEL_INIT_DUMP_TIMEOUT (10000 * GXP_TIME_DELAY_FACTOR)
 #define SSCD_MSG_LENGTH 64
+
+#define SYNC_BARRIER_BLOCK	0x00100000
+#define SYNC_BARRIER_BASE(_x_)	((_x_) << 12)
 
 /* Enum indicating the debug dump request reason. */
 enum gxp_debug_dump_init_type {
@@ -50,6 +52,22 @@ static void gxp_debug_dump_cache_flush(struct gxp_dev *gxp)
 	return;
 }
 
+static u32 gxp_read_sync_barrier_shadow(struct gxp_dev *gxp, uint index)
+{
+	uint barrier_reg_offset;
+
+	if (index >= SYNC_BARRIER_COUNT) {
+		dev_err(gxp->dev,
+			"Attempt to read non-existent sync barrier: %0u\n",
+			index);
+		return 0;
+	}
+
+	barrier_reg_offset = SYNC_BARRIER_BLOCK + SYNC_BARRIER_BASE(index) +
+			     SYNC_BARRIER_SHADOW_OFFSET;
+
+	return gxp_read_32(gxp, barrier_reg_offset);
+}
 
 static void
 gxp_get_common_registers(struct gxp_dev *gxp, struct gxp_seg_header *seg_header,
@@ -247,8 +265,8 @@ static void gxp_get_common_dump(struct gxp_dev *gxp)
 
 #if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
 static void gxp_send_to_sscd(struct gxp_dev *gxp, void *segs, int seg_cnt,
-			     const char *info) {
-
+			     const char *info)
+{
 	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
 	struct sscd_platform_data *pdata =
 		(struct sscd_platform_data *)mgr->sscd_pdata;
@@ -337,11 +355,10 @@ static void gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
 
 	for (i = 0; i < GXP_NUM_CORE_SEGMENTS; i++)
 		core_dump_header->seg_header[i].valid = 0;
-
-	return;
 }
 
-static void gxp_free_segments(struct gxp_dev *gxp) {
+static void gxp_free_segments(struct gxp_dev *gxp)
+{
 #if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
 	int core_id;
 
@@ -351,7 +368,8 @@ static void gxp_free_segments(struct gxp_dev *gxp) {
 	kfree(gxp->debug_dump_mgr->common_dump);
 }
 
-static int gxp_init_segments(struct gxp_dev *gxp) {
+static int gxp_init_segments(struct gxp_dev *gxp)
+{
 #if !IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
 	return 0;
 #else
@@ -384,7 +402,8 @@ err_out:
 #endif
 }
 
-static void gxp_handle_dram_dump(struct gxp_dev *gxp, uint32_t core_id) {
+static void gxp_handle_dram_dump(struct gxp_dev *gxp, uint32_t core_id)
+{
 	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
 	struct gxp_core_dump_header *core_dump_header =
 		&mgr->core_dump->core_dump_header[core_id];
@@ -407,7 +426,8 @@ static void gxp_handle_dram_dump(struct gxp_dev *gxp, uint32_t core_id) {
 }
 
 static bool gxp_is_segment_valid(struct gxp_dev *gxp, uint32_t core_id,
-				 int seg_idx) {
+				 int seg_idx)
+{
 	struct gxp_core_dump *core_dump;
 	struct gxp_core_dump_header *core_dump_header;
 	struct gxp_seg_header *seg_header;

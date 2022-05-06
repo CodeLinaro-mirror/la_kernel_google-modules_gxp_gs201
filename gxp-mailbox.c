@@ -17,7 +17,7 @@
 #include "gxp-internal.h"
 #include "gxp-mailbox.h"
 #include "gxp-mailbox-driver.h"
-#include "gxp-tmp.h"
+#include "gxp-pm.h"
 
 /* Timeout of 8s by default to account for slower emulation platforms */
 static int mbx_timeout = 8000;
@@ -39,20 +39,6 @@ module_param(mbx_timeout, int, 0660);
 #define MBOX_RESP_QUEUE_NUM_ENTRIES 1024
 #define MBOX_RESP_QUEUE_SIZE                                                   \
 	(sizeof(struct gxp_response) * MBOX_RESP_QUEUE_NUM_ENTRIES)
-
-#ifndef CONFIG_GXP_HAS_SYSMMU
-/* Constants for static queues in systems without a SysMMU */
-
-/*
- * Queues in scratchpad space start at 0x280 to allow 0x180 of space for
- * emulated registers in systems using software mailboxes.
- */
-#define MBOX_CMD_QUEUE_SCRATCHPAD_OFFSET 0x280
-#define MBOX_RESP_QUEUE_SCRATCHPAD_OFFSET                                      \
-	(MBOX_CMD_QUEUE_SCRATCHPAD_OFFSET + MBOX_CMD_QUEUE_SIZE)
-#define MBOX_DESCRIPTOR_SCRATCHPAD_OFFSET                                      \
-	(MBOX_RESP_QUEUE_SCRATCHPAD_OFFSET + MBOX_RESP_QUEUE_SIZE)
-#endif
 
 /*
  * Returns the number of elements in a circular queue given its @head, @tail,
@@ -236,9 +222,24 @@ static void gxp_mailbox_handle_response(struct gxp_mailbox *mailbox,
 					container_of(cur->resp,
 						     struct gxp_async_response,
 						     resp);
+
 				cancel_delayed_work(&async_resp->timeout_work);
+				if (async_resp->memory_power_state !=
+				    AUR_MEM_UNDEFINED)
+					gxp_pm_update_requested_memory_power_state(
+						async_resp->mailbox->gxp,
+						async_resp->memory_power_state,
+						AUR_MEM_UNDEFINED);
+				if (async_resp->gxp_power_state != AUR_OFF)
+					gxp_pm_update_requested_power_state(
+						async_resp->mailbox->gxp,
+						async_resp->gxp_power_state,
+						async_resp->requested_aggressor,
+						AUR_OFF, true);
+
 				spin_lock_irqsave(async_resp->dest_queue_lock,
 						  flags);
+
 				list_add_tail(&async_resp->list_entry,
 					      async_resp->dest_queue);
 				/*
@@ -248,9 +249,24 @@ static void gxp_mailbox_handle_response(struct gxp_mailbox *mailbox,
 				 * wait_list_lock and cancelling the timeout.
 				 */
 				async_resp->dest_queue = NULL;
+
+				/*
+				 * Don't release the dest_queue_lock until both
+				 * any eventfd has been signaled and any waiting
+				 * thread has been woken. Otherwise one thread
+				 * might consume and free the response before
+				 * this function is done with it.
+				 */
+				if (async_resp->eventfd) {
+					gxp_eventfd_signal(async_resp->eventfd);
+					gxp_eventfd_put(async_resp->eventfd);
+				}
+
+				wake_up(async_resp->dest_queue_waitq);
+
 				spin_unlock_irqrestore(
 					async_resp->dest_queue_lock, flags);
-				wake_up(async_resp->dest_queue_waitq);
+
 			}
 			kfree(cur);
 			break;
@@ -385,7 +401,8 @@ static inline void gxp_mailbox_handle_irq(struct gxp_mailbox *mailbox)
 #define _RESPONSE_WORKQUEUE_NAME(_x_) "gxp_responses_" #_x_
 #define RESPONSE_WORKQUEUE_NAME(_x_) _RESPONSE_WORKQUEUE_NAME(_x_)
 static struct gxp_mailbox *create_mailbox(struct gxp_mailbox_manager *mgr,
-					  u8 core_id)
+					  struct gxp_virtual_device *vd,
+					  uint virt_core, u8 core_id)
 {
 	struct gxp_mailbox *mailbox;
 
@@ -400,7 +417,7 @@ static struct gxp_mailbox *create_mailbox(struct gxp_mailbox_manager *mgr,
 
 	/* Allocate and initialize the command queue */
 	mailbox->cmd_queue = (struct gxp_command *)gxp_dma_alloc_coherent(
-		mailbox->gxp, BIT(mailbox->core_id),
+		mailbox->gxp, vd, BIT(virt_core),
 		sizeof(struct gxp_command) * MBOX_CMD_QUEUE_NUM_ENTRIES,
 		&(mailbox->cmd_queue_device_addr), GFP_KERNEL, 0);
 	if (!mailbox->cmd_queue)
@@ -412,7 +429,7 @@ static struct gxp_mailbox *create_mailbox(struct gxp_mailbox_manager *mgr,
 
 	/* Allocate and initialize the response queue */
 	mailbox->resp_queue = (struct gxp_response *)gxp_dma_alloc_coherent(
-		mailbox->gxp, BIT(mailbox->core_id),
+		mailbox->gxp, vd, BIT(virt_core),
 		sizeof(struct gxp_response) * MBOX_RESP_QUEUE_NUM_ENTRIES,
 		&(mailbox->resp_queue_device_addr), GFP_KERNEL, 0);
 	if (!mailbox->resp_queue)
@@ -425,7 +442,7 @@ static struct gxp_mailbox *create_mailbox(struct gxp_mailbox_manager *mgr,
 	/* Allocate and initialize the mailbox descriptor */
 	mailbox->descriptor =
 		(struct gxp_mailbox_descriptor *)gxp_dma_alloc_coherent(
-			mailbox->gxp, BIT(mailbox->core_id),
+			mailbox->gxp, vd, BIT(virt_core),
 			sizeof(struct gxp_mailbox_descriptor),
 			&(mailbox->descriptor_device_addr), GFP_KERNEL, 0);
 	if (!mailbox->descriptor)
@@ -446,18 +463,18 @@ static struct gxp_mailbox *create_mailbox(struct gxp_mailbox_manager *mgr,
 	return mailbox;
 
 err_workqueue:
-	gxp_dma_free_coherent(mailbox->gxp, BIT(mailbox->core_id),
+	gxp_dma_free_coherent(mailbox->gxp, vd, BIT(virt_core),
 			      sizeof(struct gxp_mailbox_descriptor),
 			      mailbox->descriptor,
 			      mailbox->descriptor_device_addr);
 err_descriptor:
 	gxp_dma_free_coherent(
-		mailbox->gxp, BIT(mailbox->core_id),
+		mailbox->gxp, vd, BIT(virt_core),
 		sizeof(struct gxp_response) * mailbox->resp_queue_size,
 		mailbox->resp_queue, mailbox->resp_queue_device_addr);
 err_resp_queue:
 	gxp_dma_free_coherent(
-		mailbox->gxp, BIT(mailbox->core_id),
+		mailbox->gxp, vd, BIT(virt_core),
 		sizeof(struct gxp_command) * mailbox->cmd_queue_size,
 		mailbox->cmd_queue, mailbox->cmd_queue_device_addr);
 err_cmd_queue:
@@ -489,11 +506,12 @@ static void enable_mailbox(struct gxp_mailbox *mailbox)
 }
 
 struct gxp_mailbox *gxp_mailbox_alloc(struct gxp_mailbox_manager *mgr,
-				      u8 core_id)
+				      struct gxp_virtual_device *vd,
+				      uint virt_core, u8 core_id)
 {
 	struct gxp_mailbox *mailbox;
 
-	mailbox = create_mailbox(mgr, core_id);
+	mailbox = create_mailbox(mgr, vd, virt_core, core_id);
 	if (IS_ERR(mailbox))
 		return mailbox;
 
@@ -503,9 +521,14 @@ struct gxp_mailbox *gxp_mailbox_alloc(struct gxp_mailbox_manager *mgr,
 }
 
 void gxp_mailbox_release(struct gxp_mailbox_manager *mgr,
-			struct gxp_mailbox *mailbox)
+			 struct gxp_virtual_device *vd, uint virt_core,
+			 struct gxp_mailbox *mailbox)
 {
 	int i;
+	struct gxp_mailbox_wait_list *cur, *nxt;
+	struct gxp_async_response *async_resp;
+	struct list_head resps_to_flush;
+	unsigned long flags;
 
 	if (!mailbox) {
 		dev_err(mgr->gxp->dev,
@@ -528,6 +551,52 @@ void gxp_mailbox_release(struct gxp_mailbox_manager *mgr,
 			cancel_work_sync(mailbox->interrupt_handlers[i]);
 	}
 
+	/*
+	 * At this point only async responses should be pending. Flush them all
+	 * from the `wait_list` at once so any remaining timeout workers
+	 * waiting on `wait_list_lock` will know their responses have been
+	 * handled already.
+	 */
+	INIT_LIST_HEAD(&resps_to_flush);
+	mutex_lock(&mailbox->wait_list_lock);
+	list_for_each_entry_safe(cur, nxt, &mailbox->wait_list, list) {
+		list_del(&cur->list);
+		if (cur->is_async) {
+			list_add_tail(&cur->list, &resps_to_flush);
+			/*
+			 * Clear the response's destination queue so that if the
+			 * timeout worker is running, it won't try to process
+			 * this response after `wait_list_lock` is released.
+			 */
+			async_resp = container_of(
+				cur->resp, struct gxp_async_response, resp);
+			spin_lock_irqsave(async_resp->dest_queue_lock, flags);
+			async_resp->dest_queue = NULL;
+			spin_unlock_irqrestore(async_resp->dest_queue_lock,
+					       flags);
+
+		} else {
+			dev_warn(
+				mailbox->gxp->dev,
+				"Unexpected synchronous command pending on mailbox release\n");
+			kfree(cur);
+		}
+	}
+	mutex_unlock(&mailbox->wait_list_lock);
+
+	/*
+	 * Cancel the timeout timer of and free any responses that were still in
+	 * the `wait_list` above.
+	 */
+	list_for_each_entry_safe(cur, nxt, &resps_to_flush, list) {
+		list_del(&cur->list);
+		async_resp = container_of(cur->resp, struct gxp_async_response,
+					  resp);
+		cancel_delayed_work_sync(&async_resp->timeout_work);
+		kfree(async_resp);
+		kfree(cur);
+	}
+
 	/* Reset the mailbox HW */
 	gxp_mailbox_reset_hw(mailbox);
 
@@ -541,21 +610,19 @@ void gxp_mailbox_release(struct gxp_mailbox_manager *mgr,
 
 	/* Clean up resources */
 	gxp_dma_free_coherent(
-		mailbox->gxp, BIT(mailbox->core_id),
+		mailbox->gxp, vd, BIT(virt_core),
 		sizeof(struct gxp_command) * mailbox->cmd_queue_size,
 		mailbox->cmd_queue, mailbox->cmd_queue_device_addr);
 	gxp_dma_free_coherent(
-		mailbox->gxp, BIT(mailbox->core_id),
+		mailbox->gxp, vd, BIT(virt_core),
 		sizeof(struct gxp_response) * mailbox->resp_queue_size,
 		mailbox->resp_queue, mailbox->resp_queue_device_addr);
-	gxp_dma_free_coherent(mailbox->gxp, BIT(mailbox->core_id),
+	gxp_dma_free_coherent(mailbox->gxp, vd, BIT(virt_core),
 			      sizeof(struct gxp_mailbox_descriptor),
 			      mailbox->descriptor,
 			      mailbox->descriptor_device_addr);
 	destroy_workqueue(mailbox->response_wq);
 	kfree(mailbox);
-
-	return;
 }
 
 void gxp_mailbox_reset(struct gxp_mailbox *mailbox)
@@ -729,6 +796,23 @@ static void async_cmd_timeout_work(struct work_struct *work)
 		async_resp->resp.status = GXP_RESP_CANCELLED;
 		list_add_tail(&async_resp->list_entry, async_resp->dest_queue);
 		spin_unlock_irqrestore(async_resp->dest_queue_lock, flags);
+
+		if (async_resp->memory_power_state != AUR_MEM_UNDEFINED)
+			gxp_pm_update_requested_memory_power_state(
+				async_resp->mailbox->gxp,
+				async_resp->memory_power_state,
+				AUR_MEM_UNDEFINED);
+		if (async_resp->gxp_power_state != AUR_OFF)
+			gxp_pm_update_requested_power_state(
+				async_resp->mailbox->gxp,
+				async_resp->gxp_power_state,
+				async_resp->requested_aggressor, AUR_OFF, true);
+
+		if (async_resp->eventfd) {
+			gxp_eventfd_signal(async_resp->eventfd);
+			gxp_eventfd_put(async_resp->eventfd);
+		}
+
 		wake_up(async_resp->dest_queue_waitq);
 	} else {
 		spin_unlock_irqrestore(async_resp->dest_queue_lock, flags);
@@ -739,7 +823,10 @@ int gxp_mailbox_execute_cmd_async(struct gxp_mailbox *mailbox,
 				  struct gxp_command *cmd,
 				  struct list_head *resp_queue,
 				  spinlock_t *queue_lock,
-				  wait_queue_head_t *queue_waitq)
+				  wait_queue_head_t *queue_waitq,
+				  uint gxp_power_state, uint memory_power_state,
+				  bool requested_aggressor,
+				  struct gxp_eventfd *eventfd)
 {
 	struct gxp_async_response *async_resp;
 	int ret;
@@ -752,11 +839,25 @@ int gxp_mailbox_execute_cmd_async(struct gxp_mailbox *mailbox,
 	async_resp->dest_queue = resp_queue;
 	async_resp->dest_queue_lock = queue_lock;
 	async_resp->dest_queue_waitq = queue_waitq;
+	async_resp->gxp_power_state = gxp_power_state;
+	async_resp->memory_power_state = memory_power_state;
+	async_resp->requested_aggressor = requested_aggressor;
+	if (eventfd && gxp_eventfd_get(eventfd))
+		async_resp->eventfd = eventfd;
+	else
+		async_resp->eventfd = NULL;
 
 	INIT_DELAYED_WORK(&async_resp->timeout_work, async_cmd_timeout_work);
 	schedule_delayed_work(&async_resp->timeout_work,
 			      msecs_to_jiffies(MAILBOX_TIMEOUT));
 
+	if (gxp_power_state != AUR_OFF)
+		gxp_pm_update_requested_power_state(mailbox->gxp, AUR_OFF, true,
+						    gxp_power_state,
+						    requested_aggressor);
+	if (memory_power_state != AUR_MEM_UNDEFINED)
+		gxp_pm_update_requested_memory_power_state(
+			mailbox->gxp, AUR_MEM_UNDEFINED, memory_power_state);
 	ret = gxp_mailbox_enqueue_cmd(mailbox, cmd, &async_resp->resp,
 				      /* resp_is_async = */ true);
 	if (ret)
@@ -765,6 +866,14 @@ int gxp_mailbox_execute_cmd_async(struct gxp_mailbox *mailbox,
 	return 0;
 
 err_free_resp:
+	if (memory_power_state != AUR_MEM_UNDEFINED)
+		gxp_pm_update_requested_memory_power_state(
+			mailbox->gxp, memory_power_state, AUR_MEM_UNDEFINED);
+	if (gxp_power_state != AUR_OFF)
+		gxp_pm_update_requested_power_state(mailbox->gxp,
+						    gxp_power_state,
+						    requested_aggressor,
+						    AUR_OFF, true);
 	cancel_delayed_work_sync(&async_resp->timeout_work);
 	kfree(async_resp);
 	return ret;

@@ -31,6 +31,7 @@
 #include "gxp-debug-dump.h"
 #include "gxp-debugfs.h"
 #include "gxp-dma.h"
+#include "gxp-dmabuf.h"
 #include "gxp-firmware.h"
 #include "gxp-firmware-data.h"
 #include "gxp-internal.h"
@@ -61,6 +62,16 @@ static struct platform_device gxp_sscd_dev = {
 	},
 };
 #endif  // CONFIG_SUBSYSTEM_COREDUMP
+
+/* Mapping from GXP_POWER_STATE_* to enum aur_power_state in gxp-pm.h */
+static const uint aur_state_array[GXP_POWER_STATE_READY + 1] = {
+	AUR_OFF, AUR_UUD, AUR_SUD, AUR_UD, AUR_NOM, AUR_READY
+};
+/* Mapping from MEMORY_POWER_STATE_* to enum aur_memory_power_state in gxp-pm.h */
+static const uint aur_memory_state_array[MEMORY_POWER_STATE_MAX + 1] = {
+	AUR_MEM_UNDEFINED, AUR_MEM_MIN,	      AUR_MEM_VERY_LOW, AUR_MEM_LOW,
+	AUR_MEM_HIGH,	   AUR_MEM_VERY_HIGH, AUR_MEM_MAX
+};
 
 static int gxp_open(struct inode *inode, struct file *file)
 {
@@ -117,7 +128,6 @@ static int gxp_map_buffer(struct gxp_client *client,
 	struct gxp_map_ioctl ibuf;
 	struct gxp_mapping *map;
 	int ret = 0;
-	uint phys_core_list;
 
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
 		return -EFAULT;
@@ -130,49 +140,21 @@ static int gxp_map_buffer(struct gxp_client *client,
 			"Mapped buffers must be cache line aligned and padded.\n");
 		return -EINVAL;
 	}
+	if (ibuf.virtual_core_list == 0)
+		return -EINVAL;
 
-	/* Caller must hold VIRTUAL_DEVICE wakelock */
 	down_read(&client->semaphore);
 
-	if (!client->has_vd_wakelock) {
+	if (!client->vd) {
 		dev_err(gxp->dev,
-			"GXP_MAP_BUFFER requires the client hold a VIRTUAL_DEVICE wakelock\n");
+			"GXP_MAP_BUFFER requires the client allocate a VIRTUAL_DEVICE\n");
 		ret = -ENODEV;
 		goto out;
 	}
 
-	phys_core_list = gxp_vd_virt_core_list_to_phys_core_list(
-		client->vd, ibuf.virtual_core_list);
-	if (phys_core_list == 0) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-#ifndef CONFIG_GXP_HAS_SYSMMU
-	/*
-	 * TODO(b/193272602) On systems without a SysMMU, all attempts to map
-	 * the same buffer must use the same mapping/bounce buffer or cores
-	 * may corrupt each others' updates to the buffer. Once mirror mapping
-	 * is supported, and a buffer can be mapped to multiple cores at once,
-	 * attempting to remap a buffer can be considered an error and this
-	 * check removed.
-	 */
-	/* Check if this buffer has already been mapped */
-	map = gxp_mapping_get_host(gxp, ibuf.host_address);
-	if (map) {
-		ibuf.device_address = map->device_address;
-		if (copy_to_user(argp, &ibuf, sizeof(ibuf))) {
-			ret = -EFAULT;
-			goto out
-		}
-
-		map->map_count++;
-		goto out;
-	}
-#endif
-
-	map = gxp_mapping_create(gxp, phys_core_list, ibuf.host_address,
-				 ibuf.size, /*gxp_dma_flags=*/0,
+	map = gxp_mapping_create(gxp, client->vd, ibuf.virtual_core_list,
+				 ibuf.host_address, ibuf.size,
+				 /*gxp_dma_flags=*/0,
 				 mapping_flags_to_dma_dir(ibuf.flags));
 	if (IS_ERR(map)) {
 		ret = PTR_ERR(map);
@@ -215,18 +197,21 @@ static int gxp_unmap_buffer(struct gxp_client *client,
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
 		return -EFAULT;
 
-	/* Caller must hold VIRTUAL_DEVICE wakelock */
 	down_read(&client->semaphore);
 
-	if (!client->has_vd_wakelock) {
+	if (!client->vd) {
 		dev_err(gxp->dev,
-			"GXP_UNMAP_BUFFER requires the client hold a VIRTUAL_DEVICE wakelock\n");
+			"GXP_UNMAP_BUFFER requires the client allocate a VIRTUAL_DEVICE\n");
 		ret = -ENODEV;
 		goto out;
 	}
 
-	map = gxp_mapping_get(gxp, ibuf.device_address);
+	map = gxp_mapping_get(gxp, (dma_addr_t)ibuf.device_address);
 	if (!map) {
+		ret = -EINVAL;
+		goto out;
+	} else if (!map->host_address) {
+		dev_err(gxp->dev, "dma-bufs must be unmapped via GXP_UNMAP_DMABUF\n");
 		ret = -EINVAL;
 		goto out;
 	}
@@ -255,17 +240,16 @@ static int gxp_sync_buffer(struct gxp_client *client,
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
 		return -EFAULT;
 
-	/* Caller must hold VIRTUAL_DEVICE wakelock */
 	down_read(&client->semaphore);
 
-	if (!client->has_vd_wakelock) {
+	if (!client->vd) {
 		dev_err(gxp->dev,
-			"GXP_SYNC_BUFFER requires the client hold a VIRTUAL_DEVICE wakelock\n");
+			"GXP_SYNC_BUFFER requires the client allocate a VIRTUAL_DEVICE\n");
 		ret = -ENODEV;
 		goto out;
 	}
 
-	map = gxp_mapping_get(gxp, ibuf.device_address);
+	map = gxp_mapping_get(gxp, (dma_addr_t)ibuf.device_address);
 	if (!map) {
 		ret = -EINVAL;
 		goto out;
@@ -280,15 +264,17 @@ out:
 	return ret;
 }
 
-static int gxp_mailbox_command(struct gxp_client *client,
-			       struct gxp_mailbox_command_ioctl __user *argp)
+static int
+gxp_mailbox_command_compat(struct gxp_client *client,
+			   struct gxp_mailbox_command_compat_ioctl __user *argp)
 {
 	struct gxp_dev *gxp = client->gxp;
-	struct gxp_mailbox_command_ioctl ibuf;
+	struct gxp_mailbox_command_compat_ioctl ibuf;
 	struct gxp_command cmd;
 	struct buffer_descriptor buffer;
-	int phys_core;
+	int virt_core, phys_core;
 	int ret = 0;
+	uint gxp_power_state, memory_power_state;
 
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf))) {
 		dev_err(gxp->dev,
@@ -302,15 +288,18 @@ static int gxp_mailbox_command(struct gxp_client *client,
 	if (!client->has_vd_wakelock) {
 		dev_err(gxp->dev,
 			"GXP_MAILBOX_COMMAND requires the client hold a VIRTUAL_DEVICE wakelock\n");
-		ret = -ENODEV;
-		goto out;
+		up_read(&client->semaphore);
+		return -ENODEV;
 	}
 
-	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, ibuf.virtual_core_id);
+	down_read(&gxp->vd_semaphore);
+
+	virt_core = ibuf.virtual_core_id;
+	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, virt_core);
 	if (phys_core < 0) {
 		dev_err(gxp->dev,
 			"Mailbox command failed: Invalid virtual core id (%u)\n",
-			ibuf.virtual_core_id);
+			virt_core);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -339,13 +328,16 @@ static int gxp_mailbox_command(struct gxp_client *client,
 	cmd.code = GXP_MBOX_CODE_DISPATCH; /* All IOCTL commands are dispatch */
 	cmd.priority = 0; /* currently unused */
 	cmd.buffer_descriptor = buffer;
+	gxp_power_state = AUR_OFF;
+	memory_power_state = AUR_MEM_UNDEFINED;
 
-	down_read(&gxp->vd_semaphore);
 	ret = gxp_mailbox_execute_cmd_async(
 		gxp->mailbox_mgr->mailboxes[phys_core], &cmd,
-		&gxp->mailbox_resp_queues[phys_core], &gxp->mailbox_resps_lock,
-		&gxp->mailbox_resp_waitqs[phys_core]);
-	up_read(&gxp->vd_semaphore);
+		&client->vd->mailbox_resp_queues[virt_core].queue,
+		&client->vd->mailbox_resp_queues[virt_core].lock,
+		&client->vd->mailbox_resp_queues[virt_core].waitq,
+		gxp_power_state, memory_power_state, true,
+		client->mb_eventfds[virt_core]);
 	if (ret) {
 		dev_err(gxp->dev, "Failed to enqueue mailbox command (ret=%d)\n",
 			ret);
@@ -360,6 +352,117 @@ static int gxp_mailbox_command(struct gxp_client *client,
 	}
 
 out:
+	up_read(&gxp->vd_semaphore);
+	up_read(&client->semaphore);
+
+	return ret;
+}
+
+static int gxp_mailbox_command(struct gxp_client *client,
+			       struct gxp_mailbox_command_ioctl __user *argp)
+{
+	struct gxp_dev *gxp = client->gxp;
+	struct gxp_mailbox_command_ioctl ibuf;
+	struct gxp_command cmd;
+	struct buffer_descriptor buffer;
+	int virt_core, phys_core;
+	int ret = 0;
+	uint gxp_power_state, memory_power_state;
+	bool requested_aggressor = false;
+
+	if (copy_from_user(&ibuf, argp, sizeof(ibuf))) {
+		dev_err(gxp->dev,
+			"Unable to copy ioctl data from user-space\n");
+		return -EFAULT;
+	}
+	if (ibuf.gxp_power_state == GXP_POWER_STATE_OFF) {
+		dev_err(gxp->dev,
+			"GXP_POWER_STATE_OFF is not a valid value when executing a mailbox command\n");
+		return -EINVAL;
+	}
+	if (ibuf.gxp_power_state < GXP_POWER_STATE_OFF ||
+	    ibuf.gxp_power_state > GXP_POWER_STATE_READY) {
+		dev_err(gxp->dev, "Requested power state is invalid\n");
+		return -EINVAL;
+	}
+	if (ibuf.memory_power_state < MEMORY_POWER_STATE_UNDEFINED ||
+	    ibuf.memory_power_state > MEMORY_POWER_STATE_MAX) {
+		dev_err(gxp->dev, "Requested memory power state is invalid\n");
+		return -EINVAL;
+	}
+
+	/* Caller must hold VIRTUAL_DEVICE wakelock */
+	down_read(&client->semaphore);
+
+	if (!client->has_vd_wakelock) {
+		dev_err(gxp->dev,
+			"GXP_MAILBOX_COMMAND requires the client hold a VIRTUAL_DEVICE wakelock\n");
+		up_read(&client->semaphore);
+		return -ENODEV;
+	}
+
+	down_read(&gxp->vd_semaphore);
+
+	virt_core = ibuf.virtual_core_id;
+	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, virt_core);
+	if (phys_core < 0) {
+		dev_err(gxp->dev,
+			"Mailbox command failed: Invalid virtual core id (%u)\n",
+			virt_core);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (!gxp_is_fw_running(gxp, phys_core)) {
+		dev_err(gxp->dev,
+			"Cannot process mailbox command for core %d when firmware isn't running\n",
+			phys_core);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (gxp->mailbox_mgr == NULL || gxp->mailbox_mgr->mailboxes == NULL ||
+	    gxp->mailbox_mgr->mailboxes[phys_core] == NULL) {
+		dev_err(gxp->dev, "Mailbox not initialized for core %d\n",
+			phys_core);
+		ret = -EIO;
+		goto out;
+	}
+
+	/* Pack the command structure */
+	buffer.address = ibuf.device_address;
+	buffer.size = ibuf.size;
+	buffer.flags = ibuf.flags;
+	/* cmd.seq is assigned by mailbox implementation */
+	cmd.code = GXP_MBOX_CODE_DISPATCH; /* All IOCTL commands are dispatch */
+	cmd.priority = 0; /* currently unused */
+	cmd.buffer_descriptor = buffer;
+	gxp_power_state = aur_state_array[ibuf.gxp_power_state];
+	memory_power_state = aur_memory_state_array[ibuf.memory_power_state];
+	requested_aggressor = (ibuf.power_flags & GXP_POWER_NON_AGGRESSOR) == 0;
+
+	ret = gxp_mailbox_execute_cmd_async(
+		gxp->mailbox_mgr->mailboxes[phys_core], &cmd,
+		&client->vd->mailbox_resp_queues[virt_core].queue,
+		&client->vd->mailbox_resp_queues[virt_core].lock,
+		&client->vd->mailbox_resp_queues[virt_core].waitq,
+		gxp_power_state, memory_power_state, requested_aggressor,
+		client->mb_eventfds[virt_core]);
+	if (ret) {
+		dev_err(gxp->dev, "Failed to enqueue mailbox command (ret=%d)\n",
+			ret);
+		goto out;
+	}
+
+	ibuf.sequence_number = cmd.seq;
+	if (copy_to_user(argp, &ibuf, sizeof(ibuf))) {
+		dev_err(gxp->dev, "Failed to copy back sequence number!\n");
+		ret = -EFAULT;
+		goto out;
+	}
+
+out:
+	up_read(&gxp->vd_semaphore);
 	up_read(&client->semaphore);
 
 	return ret;
@@ -369,10 +472,9 @@ static int gxp_mailbox_response(struct gxp_client *client,
 				struct gxp_mailbox_response_ioctl __user *argp)
 {
 	struct gxp_dev *gxp = client->gxp;
-	u16 virtual_core_id;
 	struct gxp_mailbox_response_ioctl ibuf;
 	struct gxp_async_response *resp_ptr;
-	int phys_core;
+	int virt_core;
 	unsigned long flags;
 	int ret = 0;
 
@@ -389,23 +491,16 @@ static int gxp_mailbox_response(struct gxp_client *client,
 		goto out;
 	}
 
-	virtual_core_id = ibuf.virtual_core_id;
-	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, virtual_core_id);
-	if (phys_core < 0) {
+	virt_core = ibuf.virtual_core_id;
+	if (virt_core >= client->vd->num_cores) {
 		dev_err(gxp->dev, "Mailbox response failed: Invalid virtual core id (%u)\n",
-			virtual_core_id);
+			virt_core);
 		ret = -EINVAL;
 		goto out;
 	}
 
-	if (!gxp_is_fw_running(gxp, phys_core)) {
-		dev_err(gxp->dev, "Cannot process mailbox response for core %d when firmware isn't running\n",
-			phys_core);
-		ret = -EINVAL;
-		goto out;
-	}
-
-	spin_lock_irqsave(&gxp->mailbox_resps_lock, flags);
+	spin_lock_irqsave(&client->vd->mailbox_resp_queues[virt_core].lock,
+			  flags);
 
 	/*
 	 * No timeout is required since commands have a hard timeout after
@@ -418,20 +513,26 @@ static int gxp_mailbox_response(struct gxp_client *client,
 	 * proceed per wake event.
 	 */
 	wait_event_exclusive_cmd(
-		gxp->mailbox_resp_waitqs[phys_core],
-		!list_empty(&(gxp->mailbox_resp_queues[phys_core])),
+		client->vd->mailbox_resp_queues[virt_core].waitq,
+		!list_empty(&client->vd->mailbox_resp_queues[virt_core].queue),
 		/* Release the lock before sleeping */
-		spin_unlock_irqrestore(&gxp->mailbox_resps_lock, flags),
+		spin_unlock_irqrestore(
+			&client->vd->mailbox_resp_queues[virt_core].lock,
+			flags),
 		/* Reacquire the lock after waking */
-		spin_lock_irqsave(&gxp->mailbox_resps_lock, flags));
+		spin_lock_irqsave(
+			&client->vd->mailbox_resp_queues[virt_core].lock,
+			flags));
 
-	resp_ptr = list_first_entry(&(gxp->mailbox_resp_queues[phys_core]),
-				    struct gxp_async_response, list_entry);
+	resp_ptr = list_first_entry(
+		&client->vd->mailbox_resp_queues[virt_core].queue,
+		struct gxp_async_response, list_entry);
 
 	/* Pop the front of the response list */
 	list_del(&(resp_ptr->list_entry));
 
-	spin_unlock_irqrestore(&gxp->mailbox_resps_lock, flags);
+	spin_unlock_irqrestore(&client->vd->mailbox_resp_queues[virt_core].lock,
+			       flags);
 
 	ibuf.sequence_number = resp_ptr->resp.seq;
 	switch (resp_ptr->resp.status) {
@@ -483,11 +584,7 @@ static int gxp_get_specs(struct gxp_client *client,
 	struct gxp_specs_ioctl ibuf;
 
 	ibuf.core_count = GXP_NUM_CORES;
-	ibuf.version_major = 0;
-	ibuf.version_minor = 0;
-	ibuf.version_build = 1;
-	ibuf.threads_per_core = 1;
-	ibuf.memory_per_core = 0;
+	ibuf.memory_per_core = client->gxp->memory_per_core;
 
 	if (copy_to_user(argp, &ibuf, sizeof(ibuf)))
 		return -EFAULT;
@@ -521,9 +618,10 @@ static int gxp_allocate_vd(struct gxp_client *client,
 
 	vd = gxp_vd_allocate(gxp, ibuf.core_count);
 	if (IS_ERR(vd)) {
+		ret = PTR_ERR(vd);
 		dev_err(gxp->dev,
-			"Failed to allocate virtual device for client (%ld)\n",
-			PTR_ERR(vd));
+			"Failed to allocate virtual device for client (%d)\n",
+			ret);
 		goto out;
 	}
 
@@ -542,6 +640,7 @@ gxp_etm_trace_start_command(struct gxp_client *client,
 	struct gxp_dev *gxp = client->gxp;
 	struct gxp_etm_trace_start_ioctl ibuf;
 	int phys_core;
+	int ret = 0;
 
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
 		return -EFAULT;
@@ -561,11 +660,25 @@ gxp_etm_trace_start_command(struct gxp_client *client,
 	if (ibuf.pc_match_mask_length > ETM_TRACE_PC_MATCH_MASK_LEN_MAX)
 		return -EINVAL;
 
-	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, ibuf.virtual_core_id);
+	/* Caller must hold VIRTUAL_DEVICE wakelock */
+	down_read(&client->semaphore);
+
+	if (!client->has_vd_wakelock) {
+		dev_err(gxp->dev,
+			"GXP_ETM_TRACE_START_COMMAND requires the client hold a VIRTUAL_DEVICE wakelock\n");
+		up_read(&client->semaphore);
+		return -ENODEV;
+	}
+
+	down_read(&gxp->vd_semaphore);
+
+	phys_core =
+		gxp_vd_virt_core_to_phys_core(client->vd, ibuf.virtual_core_id);
 	if (phys_core < 0) {
 		dev_err(gxp->dev, "Trace start failed: Invalid virtual core id (%u)\n",
 			ibuf.virtual_core_id);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	/*
@@ -574,7 +687,11 @@ gxp_etm_trace_start_command(struct gxp_client *client,
 	 * (b/185819530).
 	 */
 
-	return 0;
+out:
+	up_read(&gxp->vd_semaphore);
+	up_read(&client->semaphore);
+
+	return ret;
 }
 
 static int gxp_etm_trace_sw_stop_command(struct gxp_client *client,
@@ -583,16 +700,29 @@ static int gxp_etm_trace_sw_stop_command(struct gxp_client *client,
 	struct gxp_dev *gxp = client->gxp;
 	u16 virtual_core_id;
 	int phys_core;
+	int ret = 0;
 
 	if (copy_from_user(&virtual_core_id, argp, sizeof(virtual_core_id)))
 		return -EFAULT;
 
+	/* Caller must hold VIRTUAL_DEVICE wakelock */
+	down_read(&client->semaphore);
+
+	if (!client->has_vd_wakelock) {
+		dev_err(gxp->dev,
+			"GXP_ETM_TRACE_SW_STOP_COMMAND requires the client hold a VIRTUAL_DEVICE wakelock\n");
+		up_read(&client->semaphore);
+		return -ENODEV;
+	}
+
+	down_read(&gxp->vd_semaphore);
 
 	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, virtual_core_id);
 	if (phys_core < 0) {
 		dev_err(gxp->dev, "Trace stop via software trigger failed: Invalid virtual core id (%u)\n",
 			virtual_core_id);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	/*
@@ -601,7 +731,11 @@ static int gxp_etm_trace_sw_stop_command(struct gxp_client *client,
 	 * (b/185819530).
 	 */
 
-	return 0;
+out:
+	up_read(&gxp->vd_semaphore);
+	up_read(&client->semaphore);
+
+	return ret;
 }
 
 static int gxp_etm_trace_cleanup_command(struct gxp_client *client,
@@ -610,15 +744,29 @@ static int gxp_etm_trace_cleanup_command(struct gxp_client *client,
 	struct gxp_dev *gxp = client->gxp;
 	u16 virtual_core_id;
 	int phys_core;
+	int ret = 0;
 
 	if (copy_from_user(&virtual_core_id, argp, sizeof(virtual_core_id)))
 		return -EFAULT;
+
+	/* Caller must hold VIRTUAL_DEVICE wakelock */
+	down_read(&client->semaphore);
+
+	if (!client->has_vd_wakelock) {
+		dev_err(gxp->dev,
+			"GXP_ETM_TRACE_CLEANUP_COMMAND requires the client hold a VIRTUAL_DEVICE wakelock\n");
+		up_read(&client->semaphore);
+		return -ENODEV;
+	}
+
+	down_read(&gxp->vd_semaphore);
 
 	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, virtual_core_id);
 	if (phys_core < 0) {
 		dev_err(gxp->dev, "Trace cleanup failed: Invalid virtual core id (%u)\n",
 			virtual_core_id);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	/*
@@ -627,7 +775,11 @@ static int gxp_etm_trace_cleanup_command(struct gxp_client *client,
 	 * (b/185819530).
 	 */
 
-	return 0;
+out:
+	up_read(&gxp->vd_semaphore);
+	up_read(&client->semaphore);
+
+	return ret;
 }
 
 static int
@@ -647,15 +799,37 @@ gxp_etm_get_trace_info_command(struct gxp_client *client,
 	if (ibuf.type > 1)
 		return -EINVAL;
 
+	/* Caller must hold VIRTUAL_DEVICE wakelock */
+	down_read(&client->semaphore);
+
+	if (!client->has_vd_wakelock) {
+		dev_err(gxp->dev,
+			"GXP_ETM_GET_TRACE_INFO_COMMAND requires the client hold a VIRTUAL_DEVICE wakelock\n");
+		up_read(&client->semaphore);
+		return -ENODEV;
+	}
+
+	down_read(&gxp->vd_semaphore);
+
 	phys_core = gxp_vd_virt_core_to_phys_core(client->vd, ibuf.virtual_core_id);
 	if (phys_core < 0) {
 		dev_err(gxp->dev, "Get trace info failed: Invalid virtual core id (%u)\n",
 			ibuf.virtual_core_id);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	trace_header = kzalloc(GXP_TRACE_HEADER_SIZE, GFP_KERNEL);
+	if (!trace_header) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
 	trace_data = kzalloc(GXP_TRACE_RAM_SIZE, GFP_KERNEL);
+	if (!trace_data) {
+		ret = -ENOMEM;
+		goto out_free_header;
+	}
 
 	/*
 	 * TODO (b/185260919): Get trace information from system FW once
@@ -666,20 +840,25 @@ gxp_etm_get_trace_info_command(struct gxp_client *client,
 	if (copy_to_user((void __user *)ibuf.trace_header_addr, trace_header,
 			 GXP_TRACE_HEADER_SIZE)) {
 		ret = -EFAULT;
-		goto out;
+		goto out_free_data;
 	}
 
 	if (ibuf.type == 1) {
 		if (copy_to_user((void __user *)ibuf.trace_data_addr,
 				 trace_data, GXP_TRACE_RAM_SIZE)) {
 			ret = -EFAULT;
-			goto out;
+			goto out_free_data;
 		}
 	}
 
-out:
-	kfree(trace_header);
+out_free_data:
 	kfree(trace_data);
+out_free_header:
+	kfree(trace_header);
+
+out:
+	up_read(&gxp->vd_semaphore);
+	up_read(&client->semaphore);
 
 	return ret;
 }
@@ -737,6 +916,17 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
 		return -EFAULT;
 
+	down_write(&client->semaphore);
+
+	if (!client->vd) {
+		dev_err(gxp->dev,
+			"GXP_MAP_TPU_MBX_QUEUE requires the client allocate a VIRTUAL_DEVICE\n");
+		up_read(&client->semaphore);
+		return -ENODEV;
+	}
+
+	down_read(&gxp->vd_semaphore);
+
 	virtual_core_list = ibuf.virtual_core_list;
 	core_count = hweight_long(virtual_core_list);
 	phys_core_list = gxp_vd_virt_core_list_to_phys_core_list(
@@ -744,23 +934,24 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 	if (!phys_core_list) {
 		dev_err(gxp->dev, "%s: invalid virtual core list 0x%x\n",
 			__func__, virtual_core_list);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	mbx_info =
 		kmalloc(sizeof(struct edgetpu_ext_mailbox_info) + core_count *
 			sizeof(struct edgetpu_ext_mailbox_descriptor),
 			GFP_KERNEL);
-	if (!mbx_info)
-		return -ENOMEM;
-
-	down_write(&client->semaphore);
+	if (!mbx_info) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	if (client->tpu_mbx_allocated) {
 		dev_err(gxp->dev, "%s: Mappings already exist for TPU mailboxes\n",
 			__func__);
 		ret = -EBUSY;
-		goto error;
+		goto out_free;
 	}
 
 	gxp_tpu_info.tpu_fd = ibuf.tpu_fd;
@@ -773,13 +964,14 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 	if (ret) {
 		dev_err(gxp->dev, "%s: Failed to allocate ext tpu mailboxes %d\n",
 			__func__, ret);
-		goto error;
+		goto out_free;
 	}
 	/* Align queue size to page size for iommu map. */
 	mbx_info->cmdq_size = ALIGN(mbx_info->cmdq_size, PAGE_SIZE);
 	mbx_info->respq_size = ALIGN(mbx_info->respq_size, PAGE_SIZE);
 
-	ret = gxp_dma_map_tpu_buffer(gxp, phys_core_list, mbx_info);
+	ret = gxp_dma_map_tpu_buffer(gxp, client->vd, virtual_core_list,
+				     phys_core_list, mbx_info);
 	if (ret) {
 		dev_err(gxp->dev, "%s: failed to map TPU mailbox buffer %d\n",
 			__func__, ret);
@@ -787,17 +979,21 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 				       EDGETPU_EXTERNAL_CLIENT_TYPE_DSP,
 				       FREE_EXTERNAL_MAILBOX, &gxp_tpu_info,
 				       NULL);
-		goto error;
+		goto out_free;
 	}
 	client->mbx_desc.phys_core_list = phys_core_list;
+	client->mbx_desc.virt_core_list = virtual_core_list;
 	client->mbx_desc.cmdq_size = mbx_info->cmdq_size;
 	client->mbx_desc.respq_size = mbx_info->respq_size;
 	client->tpu_mbx_allocated = true;
 
-error:
+out_free:
+	kfree(mbx_info);
+
+out:
+	up_read(&gxp->vd_semaphore);
 	up_write(&client->semaphore);
 
-	kfree(mbx_info);
 	return ret;
 #else
 	return -ENODEV;
@@ -818,6 +1014,13 @@ static int gxp_unmap_tpu_mbx_queue(struct gxp_client *client,
 
 	down_write(&client->semaphore);
 
+	if (!client->vd) {
+		dev_err(gxp->dev,
+			"GXP_UNMAP_TPU_MBX_QUEUE requires the client allocate a VIRTUAL_DEVICE\n");
+		ret = -ENODEV;
+		goto out;
+	}
+
 	if (!client->tpu_mbx_allocated) {
 		dev_err(gxp->dev, "%s: No mappings exist for TPU mailboxes\n",
 			__func__);
@@ -825,7 +1028,7 @@ static int gxp_unmap_tpu_mbx_queue(struct gxp_client *client,
 		goto out;
 	}
 
-	gxp_dma_unmap_tpu_buffer(gxp, client->mbx_desc);
+	gxp_dma_unmap_tpu_buffer(gxp, client->vd, client->mbx_desc);
 
 	gxp_tpu_info.tpu_fd = ibuf.tpu_fd;
 	ret = edgetpu_ext_driver_cmd(gxp->tpu_dev.dev,
@@ -880,6 +1083,17 @@ static int gxp_read_global_counter(struct gxp_client *client,
 	struct gxp_dev *gxp = client->gxp;
 	u32 high_first, high_second, low;
 	u64 counter_val;
+	int ret = 0;
+
+	/* Caller must hold BLOCK wakelock */
+	down_read(&client->semaphore);
+
+	if (!client->has_block_wakelock) {
+		dev_err(gxp->dev,
+			"GXP_READ_GLOBAL_COUNTER requires the client hold a BLOCK wakelock\n");
+		ret = -ENODEV;
+		goto out;
+	}
 
 	high_first = gxp_read_32(gxp, GXP_REG_GLOBAL_COUNTER_HIGH);
 	low = gxp_read_32(gxp, GXP_REG_GLOBAL_COUNTER_LOW);
@@ -896,21 +1110,44 @@ static int gxp_read_global_counter(struct gxp_client *client,
 	counter_val = ((u64)high_second << 32) | low;
 
 	if (copy_to_user(argp, &counter_val, sizeof(counter_val)))
-		return -EFAULT;
+		ret = -EFAULT;
 
-	return 0;
+out:
+	up_read(&client->semaphore);
+
+	return ret;
 }
 
-static int gxp_acquire_wake_lock(struct gxp_client *client,
-				 struct gxp_acquire_wakelock_ioctl __user *argp)
+static int gxp_acquire_wake_lock_compat(
+	struct gxp_client *client,
+	struct gxp_acquire_wakelock_compat_ioctl __user *argp)
 {
 	struct gxp_dev *gxp = client->gxp;
-	struct gxp_acquire_wakelock_ioctl ibuf;
+	struct gxp_acquire_wakelock_compat_ioctl ibuf;
 	bool acquired_block_wakelock = false;
 	int ret = 0;
 
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
 		return -EFAULT;
+
+	if (ibuf.gxp_power_state == GXP_POWER_STATE_OFF) {
+		dev_err(gxp->dev,
+			"GXP_POWER_STATE_OFF is not a valid value when acquiring a wakelock\n");
+		return -EINVAL;
+	}
+	if (ibuf.gxp_power_state < GXP_POWER_STATE_OFF ||
+	    ibuf.gxp_power_state > GXP_POWER_STATE_READY) {
+		dev_err(gxp->dev, "Requested power state is invalid\n");
+		return -EINVAL;
+	}
+	if ((ibuf.memory_power_state < MEMORY_POWER_STATE_MIN ||
+	     ibuf.memory_power_state > MEMORY_POWER_STATE_MAX) &&
+	    ibuf.memory_power_state != MEMORY_POWER_STATE_UNDEFINED) {
+		dev_err(gxp->dev,
+			"Requested memory power state %d is invalid\n",
+			ibuf.memory_power_state);
+		return -EINVAL;
+	}
 
 	down_write(&client->semaphore);
 
@@ -957,6 +1194,125 @@ static int gxp_acquire_wake_lock(struct gxp_client *client,
 		client->has_vd_wakelock = true;
 	}
 
+	gxp_pm_update_requested_power_state(
+		gxp, client->requested_power_state, client->requested_aggressor,
+		aur_state_array[ibuf.gxp_power_state], true);
+	client->requested_power_state = aur_state_array[ibuf.gxp_power_state];
+	client->requested_aggressor = true;
+	gxp_pm_update_requested_memory_power_state(
+		gxp, client->requested_memory_power_state,
+		aur_memory_state_array[ibuf.memory_power_state]);
+	client->requested_memory_power_state =
+		aur_memory_state_array[ibuf.memory_power_state];
+out:
+	up_write(&client->semaphore);
+
+	return ret;
+
+err_acquiring_vd_wl:
+	/*
+	 * In a single call, if any wakelock acquisition fails, all of them do.
+	 * If the client was acquiring both wakelocks and failed to acquire the
+	 * VIRTUAL_DEVICE wakelock after successfully acquiring the BLOCK
+	 * wakelock, then release it before returning the error code.
+	 */
+	if (acquired_block_wakelock) {
+		gxp_wakelock_release(gxp);
+		client->has_block_wakelock = false;
+	}
+
+	up_write(&client->semaphore);
+
+	return ret;
+}
+
+static int gxp_acquire_wake_lock(struct gxp_client *client,
+				 struct gxp_acquire_wakelock_ioctl __user *argp)
+{
+	struct gxp_dev *gxp = client->gxp;
+	struct gxp_acquire_wakelock_ioctl ibuf;
+	bool acquired_block_wakelock = false;
+	bool requested_aggressor = false;
+	int ret = 0;
+
+	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
+		return -EFAULT;
+
+	if (ibuf.gxp_power_state == GXP_POWER_STATE_OFF) {
+		dev_err(gxp->dev,
+			"GXP_POWER_STATE_OFF is not a valid value when acquiring a wakelock\n");
+		return -EINVAL;
+	}
+	if (ibuf.gxp_power_state < GXP_POWER_STATE_OFF ||
+	    ibuf.gxp_power_state > GXP_POWER_STATE_READY) {
+		dev_err(gxp->dev, "Requested power state is invalid\n");
+		return -EINVAL;
+	}
+	if ((ibuf.memory_power_state < MEMORY_POWER_STATE_MIN ||
+	     ibuf.memory_power_state > MEMORY_POWER_STATE_MAX) &&
+	    ibuf.memory_power_state != MEMORY_POWER_STATE_UNDEFINED) {
+		dev_err(gxp->dev,
+			"Requested memory power state %d is invalid\n",
+			ibuf.memory_power_state);
+		return -EINVAL;
+	}
+
+	down_write(&client->semaphore);
+
+	/* Acquire a BLOCK wakelock if requested */
+	if (ibuf.components_to_wake & WAKELOCK_BLOCK) {
+		if (!client->has_block_wakelock) {
+			ret = gxp_wakelock_acquire(gxp);
+			acquired_block_wakelock = true;
+		}
+
+		if (ret) {
+			dev_err(gxp->dev,
+				"Failed to acquire BLOCK wakelock for client (ret=%d)\n",
+				ret);
+			goto out;
+		}
+
+		client->has_block_wakelock = true;
+	}
+
+	/* Acquire a VIRTUAL_DEVICE wakelock if requested */
+	if (ibuf.components_to_wake & WAKELOCK_VIRTUAL_DEVICE) {
+		if (!client->has_block_wakelock) {
+			dev_err(gxp->dev,
+				"Must hold BLOCK wakelock to acquire VIRTUAL_DEVICE wakelock\n");
+			ret = -EINVAL;
+			goto out;
+
+		}
+
+		if (!client->has_vd_wakelock) {
+			down_write(&gxp->vd_semaphore);
+			ret = gxp_vd_start(client->vd);
+			up_write(&gxp->vd_semaphore);
+		}
+
+		if (ret) {
+			dev_err(gxp->dev,
+				"Failed to acquire VIRTUAL_DEVICE wakelock for client (ret=%d)\n",
+				ret);
+			goto err_acquiring_vd_wl;
+		}
+
+		client->has_vd_wakelock = true;
+	}
+	requested_aggressor = (ibuf.flags & GXP_POWER_NON_AGGRESSOR) == 0;
+
+	gxp_pm_update_requested_power_state(
+		gxp, client->requested_power_state, client->requested_aggressor,
+		aur_state_array[ibuf.gxp_power_state], requested_aggressor);
+	client->requested_power_state = aur_state_array[ibuf.gxp_power_state];
+	client->requested_aggressor = requested_aggressor;
+	gxp_pm_update_requested_memory_power_state(
+		gxp, client->requested_memory_power_state,
+		aur_memory_state_array[ibuf.memory_power_state]);
+	client->requested_memory_power_state =
+		aur_memory_state_array[ibuf.memory_power_state];
 out:
 	up_write(&client->semaphore);
 
@@ -1022,6 +1378,18 @@ static int gxp_release_wake_lock(struct gxp_client *client, __u32 __user *argp)
 		}
 
 		gxp_wakelock_release(gxp);
+		/*
+		 * Other clients may still be using the BLK_AUR, check if we need
+		 * to change the power state.
+		 */
+		gxp_pm_update_requested_power_state(
+			gxp, client->requested_power_state,
+			client->requested_aggressor, AUR_OFF, true);
+		client->requested_power_state = AUR_OFF;
+		gxp_pm_update_requested_memory_power_state(
+			gxp, client->requested_memory_power_state,
+			AUR_MEM_UNDEFINED);
+		client->requested_memory_power_state = AUR_MEM_UNDEFINED;
 
 		client->has_block_wakelock = false;
 	}
@@ -1030,6 +1398,186 @@ out:
 	up_write(&client->semaphore);
 
 	return ret;
+}
+
+static int gxp_map_dmabuf(struct gxp_client *client,
+			  struct gxp_map_dmabuf_ioctl __user *argp)
+{
+	struct gxp_dev *gxp = client->gxp;
+	struct gxp_map_dmabuf_ioctl ibuf;
+	struct gxp_mapping *mapping;
+	int ret = 0;
+
+	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
+		return -EFAULT;
+
+	if (ibuf.virtual_core_list == 0)
+		return -EINVAL;
+
+	down_read(&client->semaphore);
+
+	if (!client->vd) {
+		dev_err(gxp->dev,
+			"GXP_MAP_DMABUF requires the client allocate a VIRTUAL_DEVICE\n");
+		ret = -ENODEV;
+		goto out;
+	}
+
+	mapping = gxp_dmabuf_map(gxp, client->vd, ibuf.virtual_core_list,
+				 ibuf.dmabuf_fd,
+				 /*gxp_dma_flags=*/0,
+				 mapping_flags_to_dma_dir(ibuf.flags));
+	if (IS_ERR(mapping)) {
+		ret = PTR_ERR(mapping);
+		dev_err(gxp->dev, "Failed to map dma-buf (ret=%d)\n", ret);
+		goto out;
+	}
+
+	ibuf.device_address = mapping->device_address;
+
+	if (copy_to_user(argp, &ibuf, sizeof(ibuf))) {
+		/* If the IOCTL fails, the dma-buf must be unmapped */
+		gxp_dmabuf_unmap(gxp, client->vd, ibuf.device_address);
+		ret = -EFAULT;
+	}
+
+out:
+	up_read(&client->semaphore);
+
+	return ret;
+}
+
+static int gxp_unmap_dmabuf(struct gxp_client *client,
+			    struct gxp_map_dmabuf_ioctl __user *argp)
+{
+	struct gxp_dev *gxp = client->gxp;
+	struct gxp_map_dmabuf_ioctl ibuf;
+	int ret = 0;
+
+	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
+		return -EFAULT;
+
+	down_read(&client->semaphore);
+
+	if (!client->vd) {
+		dev_err(gxp->dev,
+			"GXP_UNMAP_DMABUF requires the client allocate a VIRTUAL_DEVICE\n");
+		ret = -ENODEV;
+		goto out;
+	}
+
+	gxp_dmabuf_unmap(gxp, client->vd, ibuf.device_address);
+
+out:
+	up_read(&client->semaphore);
+
+	return ret;
+}
+
+static int gxp_register_mailbox_eventfd(
+	struct gxp_client *client,
+	struct gxp_register_mailbox_eventfd_ioctl __user *argp)
+{
+	struct gxp_register_mailbox_eventfd_ioctl ibuf;
+	struct gxp_eventfd *eventfd;
+	int ret = 0;
+
+	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
+		return -EFAULT;
+
+	down_write(&client->semaphore);
+
+	if (!client->vd) {
+		dev_err(client->gxp->dev,
+			"GXP_REGISTER_MAILBOX_EVENTFD requires the client allocate a VIRTUAL_DEVICE\n");
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (ibuf.virtual_core_id >= client->vd->num_cores) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Make sure the provided eventfd is valid */
+	eventfd = gxp_eventfd_create(ibuf.eventfd);
+	if (IS_ERR(eventfd)) {
+		ret = PTR_ERR(eventfd);
+		goto out;
+	}
+
+	/* Set the new eventfd, replacing any existing one */
+	if (client->mb_eventfds[ibuf.virtual_core_id])
+		gxp_eventfd_put(client->mb_eventfds[ibuf.virtual_core_id]);
+
+	client->mb_eventfds[ibuf.virtual_core_id] = eventfd;
+
+out:
+	up_write(&client->semaphore);
+
+	return ret;
+}
+
+static int gxp_unregister_mailbox_eventfd(
+	struct gxp_client *client,
+	struct gxp_register_mailbox_eventfd_ioctl __user *argp)
+{
+	struct gxp_register_mailbox_eventfd_ioctl ibuf;
+	int ret = 0;
+
+	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
+		return -EFAULT;
+
+	down_write(&client->semaphore);
+
+	if (!client->vd) {
+		dev_err(client->gxp->dev,
+			"GXP_UNREGISTER_MAILBOX_EVENTFD requires the client allocate a VIRTUAL_DEVICE\n");
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (ibuf.virtual_core_id >= client->vd->num_cores) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (client->mb_eventfds[ibuf.virtual_core_id])
+		gxp_eventfd_put(client->mb_eventfds[ibuf.virtual_core_id]);
+
+	client->mb_eventfds[ibuf.virtual_core_id] = NULL;
+
+out:
+	up_write(&client->semaphore);
+
+	return ret;
+}
+
+static int
+gxp_get_interface_version(struct gxp_client *client,
+			  struct gxp_interface_version_ioctl __user *argp)
+{
+	struct gxp_interface_version_ioctl ibuf;
+	int ret;
+
+	ibuf.version_major = GXP_INTERFACE_VERSION_MAJOR;
+	ibuf.version_minor = GXP_INTERFACE_VERSION_MINOR;
+	memset(ibuf.version_build, 0, GXP_INTERFACE_VERSION_BUILD_BUFFER_SIZE);
+	ret = snprintf(ibuf.version_build,
+		       GXP_INTERFACE_VERSION_BUILD_BUFFER_SIZE - 1,
+		       GIT_REPO_TAG);
+
+	if (ret < 0 || ret >= GXP_INTERFACE_VERSION_BUILD_BUFFER_SIZE) {
+		dev_warn(
+			client->gxp->dev,
+			"Buffer size insufficient to hold GIT_REPO_TAG (size=%d)\n",
+			ret);
+	}
+
+	if (copy_to_user(argp, &ibuf, sizeof(ibuf)))
+		return -EFAULT;
+
+	return 0;
 }
 
 static long gxp_ioctl(struct file *file, uint cmd, ulong arg)
@@ -1048,8 +1596,8 @@ static long gxp_ioctl(struct file *file, uint cmd, ulong arg)
 	case GXP_SYNC_BUFFER:
 		ret = gxp_sync_buffer(client, argp);
 		break;
-	case GXP_MAILBOX_COMMAND:
-		ret = gxp_mailbox_command(client, argp);
+	case GXP_MAILBOX_COMMAND_COMPAT:
+		ret = gxp_mailbox_command_compat(client, argp);
 		break;
 	case GXP_MAILBOX_RESPONSE:
 		ret = gxp_mailbox_response(client, argp);
@@ -1093,11 +1641,32 @@ static long gxp_ioctl(struct file *file, uint cmd, ulong arg)
 	case GXP_READ_GLOBAL_COUNTER:
 		ret = gxp_read_global_counter(client, argp);
 		break;
-	case GXP_ACQUIRE_WAKE_LOCK:
-		ret = gxp_acquire_wake_lock(client, argp);
+	case GXP_ACQUIRE_WAKE_LOCK_COMPAT:
+		ret = gxp_acquire_wake_lock_compat(client, argp);
 		break;
 	case GXP_RELEASE_WAKE_LOCK:
 		ret = gxp_release_wake_lock(client, argp);
+		break;
+	case GXP_MAP_DMABUF:
+		ret = gxp_map_dmabuf(client, argp);
+		break;
+	case GXP_UNMAP_DMABUF:
+		ret = gxp_unmap_dmabuf(client, argp);
+		break;
+	case GXP_MAILBOX_COMMAND:
+		ret = gxp_mailbox_command(client, argp);
+		break;
+	case GXP_REGISTER_MAILBOX_EVENTFD:
+		ret = gxp_register_mailbox_eventfd(client, argp);
+		break;
+	case GXP_UNREGISTER_MAILBOX_EVENTFD:
+		ret = gxp_unregister_mailbox_eventfd(client, argp);
+		break;
+	case GXP_ACQUIRE_WAKE_LOCK:
+		ret = gxp_acquire_wake_lock(client, argp);
+		break;
+	case GXP_GET_INTERFACE_VERSION:
+		ret = gxp_get_interface_version(client, argp);
 		break;
 	default:
 		ret = -ENOTTY; /* unknown command */
@@ -1144,9 +1713,11 @@ static int gxp_platform_probe(struct platform_device *pdev)
 	phys_addr_t offset, base_addr;
 	struct device_node *np;
 	struct platform_device *tpu_pdev;
+	struct platform_device *gsa_pdev;
 	int ret;
-	int i __maybe_unused;
-	bool tpu_found __maybe_unused;
+	int  __maybe_unused i;
+	bool __maybe_unused tpu_found;
+	u64 prop;
 
 	dev_notice(dev, "Probing gxp driver with commit %s\n", GIT_REPO_TAG);
 
@@ -1187,13 +1758,30 @@ static int gxp_platform_probe(struct platform_device *pdev)
 		goto err;
 	}
 
+	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cmu");
+	if (!IS_ERR_OR_NULL(r)) {
+		gxp->cmu.paddr = r->start;
+		gxp->cmu.size = resource_size(r);
+		gxp->cmu.vaddr = devm_ioremap_resource(dev, r);
+	}
+	/*
+	 * TODO (b/224685748): Remove this block after CMU CSR is supported
+	 * in device tree config.
+	 */
+	if (IS_ERR_OR_NULL(r) || IS_ERR_OR_NULL(gxp->cmu.vaddr)) {
+		gxp->cmu.paddr = gxp->regs.paddr - GXP_CMU_OFFSET;
+		gxp->cmu.size = GXP_CMU_SIZE;
+		gxp->cmu.vaddr = devm_ioremap(dev, gxp->cmu.paddr, gxp->cmu.size);
+		if (IS_ERR_OR_NULL(gxp->cmu.vaddr))
+			dev_warn(dev, "Failed to map CMU registers\n");
+	}
+
 	ret = gxp_pm_init(gxp);
 	if (ret) {
 		dev_err(dev, "Failed to init power management (ret=%d)\n", ret);
 		goto err;
 	}
 
-#ifndef CONFIG_GXP_USE_SW_MAILBOX
 	for (i = 0; i < GXP_NUM_CORES; i++) {
 		r = platform_get_resource(pdev, IORESOURCE_MEM, i + 1);
 		if (IS_ERR_OR_NULL(r)) {
@@ -1246,7 +1834,6 @@ static int gxp_platform_probe(struct platform_device *pdev)
 		dev_warn(dev, "TPU will not be available for interop\n");
 		gxp->tpu_dev.mbx_paddr = 0;
 	}
-#endif  // !CONFIG_GXP_USE_SW_MAILBOX
 
 	ret = gxp_dma_init(gxp);
 	if (ret) {
@@ -1260,7 +1847,6 @@ static int gxp_platform_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto err_dma_exit;
 	}
-	spin_lock_init(&gxp->mailbox_resps_lock);
 
 #if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
 	ret = gxp_debug_dump_init(gxp, &gxp_sscd_dev, &gxp_sscd_pdata);
@@ -1286,17 +1872,41 @@ static int gxp_platform_probe(struct platform_device *pdev)
 		goto err_debug_dump_exit;
 	}
 
-	ret = gxp_dma_map_resources(gxp);
+	gxp_dma_init_default_resources(gxp);
+
+	/* Get GSA device from device tree */
+	np = of_parse_phandle(dev->of_node, "gsa-device", 0);
+	if (!np) {
+		dev_warn(
+			dev,
+			"No gsa-device in device tree. Firmware authentication not available\n");
+	} else {
+		gsa_pdev = of_find_device_by_node(np);
+		if (!gsa_pdev) {
+			dev_err(dev, "GSA device not found\n");
+			of_node_put(np);
+			ret = -ENODEV;
+			goto err_vd_destroy;
+		}
+		gxp->gsa_dev = get_device(&gsa_pdev->dev);
+		of_node_put(np);
+		dev_info(
+			dev,
+			"GSA device found, Firmware authentication available\n");
+	}
+
+	ret = of_property_read_u64(dev->of_node, "gxp-memory-per-core",
+				   &prop);
 	if (ret) {
-		dev_err(dev, "Failed to map resources for GXP cores (ret=%d)\n",
-			ret);
-		goto err_vd_destroy;
+		dev_err(dev, "Unable to get memory-per-core from device tree\n");
+		gxp->memory_per_core = 0;
+	} else {
+		gxp->memory_per_core = (u32)prop;
 	}
 
 	gxp_fw_data_init(gxp);
 	gxp_telemetry_init(gxp);
 	gxp_create_debugfs(gxp);
-	gxp_pm_init(gxp);
 	gxp->thermal_mgr = gxp_thermal_init(gxp);
 	if (!gxp->thermal_mgr)
 		dev_err(dev, "Failed to init thermal driver\n");
@@ -1311,9 +1921,7 @@ err_debug_dump_exit:
 err_dma_exit:
 	gxp_dma_exit(gxp);
 err_put_tpu_dev:
-#ifndef CONFIG_GXP_USE_SW_MAILBOX
 	put_device(gxp->tpu_dev.dev);
-#endif
 err:
 	misc_deregister(&gxp->misc_dev);
 	devm_kfree(dev, (void *)gxp);
@@ -1329,11 +1937,10 @@ static int gxp_platform_remove(struct platform_device *pdev)
 	gxp_remove_debugfs(gxp);
 	gxp_fw_data_destroy(gxp);
 	gxp_vd_destroy(gxp);
-	gxp_dma_unmap_resources(gxp);
 	gxp_dma_exit(gxp);
-#ifndef CONFIG_GXP_USE_SW_MAILBOX
 	put_device(gxp->tpu_dev.dev);
-#endif
+	if (gxp->gsa_dev)
+		put_device(gxp->gsa_dev);
 	misc_deregister(&gxp->misc_dev);
 
 	gxp_pm_destroy(gxp);

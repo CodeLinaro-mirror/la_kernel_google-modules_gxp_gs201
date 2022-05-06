@@ -7,6 +7,7 @@
 #ifndef __GXP_MAILBOX_H__
 #define __GXP_MAILBOX_H__
 
+#include "gxp-client.h"
 #include "gxp-internal.h"
 
 /* Command/Response Structures */
@@ -78,8 +79,22 @@ struct gxp_async_response {
 	struct gxp_mailbox *mailbox;
 	/* Queue to add the response to once it is complete or timed out */
 	struct list_head *dest_queue;
+	/*
+	 * The lock that protects queue pointed to by `dest_queue`.
+	 * The mailbox code also uses this lock to protect changes to the
+	 * `dest_queue` pointer itself when processing this response.
+	 */
 	spinlock_t *dest_queue_lock;
+	/* Queue of clients to notify when this response is processed */
 	wait_queue_head_t *dest_queue_waitq;
+	/* Specified power state vote during the command execution */
+	uint gxp_power_state;
+	/* Specified memory power state vote during the command execution */
+	uint memory_power_state;
+	/* Specified whether the power state vote is requested with aggressor flag */
+	bool requested_aggressor;
+	/* gxp_eventfd to signal when the response completes. May be NULL */
+	struct gxp_eventfd *eventfd;
 };
 
 enum gxp_response_status {
@@ -164,8 +179,10 @@ struct gxp_mailbox_manager *gxp_mailbox_create_manager(struct gxp_dev *gxp,
  */
 
 struct gxp_mailbox *gxp_mailbox_alloc(struct gxp_mailbox_manager *mgr,
-				      u8 core_id);
+				      struct gxp_virtual_device *vd,
+				      uint virt_core, u8 core_id);
 void gxp_mailbox_release(struct gxp_mailbox_manager *mgr,
+			 struct gxp_virtual_device *vd, uint virt_core,
 			 struct gxp_mailbox *mailbox);
 
 void gxp_mailbox_reset(struct gxp_mailbox *mailbox);
@@ -177,7 +194,10 @@ int gxp_mailbox_execute_cmd_async(struct gxp_mailbox *mailbox,
 				  struct gxp_command *cmd,
 				  struct list_head *resp_queue,
 				  spinlock_t *queue_lock,
-				  wait_queue_head_t *queue_waitq);
+				  wait_queue_head_t *queue_waitq,
+				  uint gxp_power_state, uint memory_power_state,
+				  bool requested_aggressor,
+				  struct gxp_eventfd *eventfd);
 
 int gxp_mailbox_register_interrupt_handler(struct gxp_mailbox *mailbox,
 					   u32 int_bit,
