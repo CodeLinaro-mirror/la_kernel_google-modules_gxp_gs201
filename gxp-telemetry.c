@@ -340,7 +340,7 @@ int gxp_telemetry_mmap_buffers(struct gxp_dev *gxp, u8 type,
 		return -ENODEV;
 
 	/* Total size must divide evenly into 1 page-aligned buffer per core */
-	if (!total_size || !IS_ALIGNED(total_size, PAGE_SIZE * GXP_NUM_CORES))
+	if (!total_size || total_size % (PAGE_SIZE * GXP_NUM_CORES))
 		return -EINVAL;
 
 	mutex_lock(&gxp->telemetry_mgr->lock);
@@ -460,6 +460,7 @@ out:
  * @core: The core in @gxp to notify of the telemetry state change
  * @type: Either `GXP_TELEMETRY_TYPE_LOGGING` or `GXP_TELEMETRY_TYPE_TRACING`
  *
+ * Caller must hold `telemetry_mgr->lock`.
  * Caller must hold @gxp's virtual device lock
  *
  * Return:
@@ -516,6 +517,7 @@ static int notify_core_and_wait_for_disable(struct gxp_dev *gxp, uint core,
  * @type: Either `GXP_TELEMETRY_TYPE_LOGGING` or `GXP_TELEMETRY_TYPE_TRACING`
  *
  * Caller must hold `telemetry_mgr->lock`.
+ * Caller must hold `gxp->vd_semaphore` for reading.
  *
  * Return:
  * * 0       - Success
@@ -553,7 +555,6 @@ static int telemetry_disable_locked(struct gxp_dev *gxp, u8 type)
 					      null_daddrs, 0);
 
 	/* Notify any running cores that firmware-data was updated */
-	down_read(&gxp->vd_semaphore);
 	for (core = 0; core < GXP_NUM_CORES; core++) {
 		if (gxp_is_fw_running(gxp, core)) {
 			ret = notify_core_and_wait_for_disable(gxp, core, type);
@@ -564,7 +565,6 @@ static int telemetry_disable_locked(struct gxp_dev *gxp, u8 type)
 					__func__, core, type, ret);
 		}
 	}
-	up_read(&gxp->vd_semaphore);
 
 	return 0;
 }
@@ -574,9 +574,11 @@ int gxp_telemetry_disable(struct gxp_dev *gxp, u8 type)
 	int ret;
 
 	mutex_lock(&gxp->telemetry_mgr->lock);
+	down_read(&gxp->vd_semaphore);
 
 	ret = telemetry_disable_locked(gxp, type);
 
+	up_read(&gxp->vd_semaphore);
 	mutex_unlock(&gxp->telemetry_mgr->lock);
 
 	return ret;
@@ -628,11 +630,13 @@ int gxp_telemetry_unregister_eventfd(struct gxp_dev *gxp, u8 type)
 
 	switch (type) {
 	case GXP_TELEMETRY_TYPE_LOGGING:
-		eventfd_ctx_put(gxp->telemetry_mgr->logging_efd);
+		if (gxp->telemetry_mgr->logging_efd)
+			eventfd_ctx_put(gxp->telemetry_mgr->logging_efd);
 		gxp->telemetry_mgr->logging_efd = NULL;
 		break;
 	case GXP_TELEMETRY_TYPE_TRACING:
-		eventfd_ctx_put(gxp->telemetry_mgr->tracing_efd);
+		if (gxp->telemetry_mgr->tracing_efd)
+			eventfd_ctx_put(gxp->telemetry_mgr->tracing_efd);
 		gxp->telemetry_mgr->tracing_efd = NULL;
 		break;
 	default:

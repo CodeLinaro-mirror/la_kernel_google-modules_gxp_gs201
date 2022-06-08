@@ -14,7 +14,7 @@
 #ifndef __GXP_HOST_DEVICE_STRUCTURES_H__
 #define __GXP_HOST_DEVICE_STRUCTURES_H__
 
-#define NUM_CORES 4
+#define MAX_NUM_CORES 4
 #define NUM_SYSTEM_SEMAPHORES 64
 
 /* Bit masks for the status fields in the telemetry structures. */
@@ -24,6 +24,50 @@
 #define GXP_TELEMETRY_DEVICE_STATUS_ENABLED (1 << 0)
 /* There was an attempt to use the buffers but their content was invalid. */
 #define GXP_TELEMETRY_DEVICE_STATUS_SANITY_CHECK_FAILED (1 << 1)
+
+/* Definitions for host->device boot mode requests */
+/*
+ * Request that the core performs a normal cold boot on the next power-on event.
+ * This does not actually wake the core up, but's required before powering the
+ * core up if cold boot is desired.
+ * Core power-on could be performed using any wake-up source like the doorbells.
+ */
+#define GXP_BOOT_MODE_REQUEST_COLD_BOOT                 0
+
+/*
+ * Request that the core suspends on the next suspend signal arrival. This does
+ * not trigger a suspend operation. A subsequent mailbox command or notification
+ * is needed to trigger the actual transition.
+ */
+#define GXP_BOOT_MODE_REQUEST_SUSPEND                   1
+
+/*
+ * Request the core resumes on the next power on-event. This does not trigger a
+ * resume operation, but's required before powering the core up if warm
+ * boot/resume is desired.
+ * Core power-on could be performed using any wake-up source like direct LPM
+ * transition into PS0.
+ */
+#define GXP_BOOT_MODE_REQUEST_RESUME                    2
+
+/* Cold boot status definitions */
+#define GXP_BOOT_MODE_STATUS_COLD_BOOT_PENDING          0
+#define GXP_BOOT_MODE_STATUS_COLD_BOOT_COMPLETED        3
+
+/* Core suspend status definitions */
+#define GXP_BOOT_MODE_STATUS_SUSPEND_PENDING            1
+#define GXP_BOOT_MODE_STATUS_SUSPEND_STARTED            4
+#define GXP_BOOT_MODE_STATUS_SUSPEND_COMPLETED          5
+#define GXP_BOOT_MODE_STATUS_SUSPEND_ABORTED            6
+
+/* Core resume/warm boot status definitions */
+#define GXP_BOOT_MODE_STATUS_RESUME_PENDING             2
+#define GXP_BOOT_MODE_STATUS_RESUME_STARTED             7
+#define GXP_BOOT_MODE_STATUS_RESUME_COMPLETED           8
+#define GXP_BOOT_MODE_STATUS_RESUME_FAILED              9
+
+/* Invalid boot mode request code */
+#define GXP_BOOT_MODE_STATUS_INVALID_MODE               10
 
 /* A structure describing the state of the doorbells on the system. */
 struct gxp_doorbells_descriptor {
@@ -112,7 +156,7 @@ struct gxp_telemetry_descriptor {
 		uint32_t buffer_size;
 		/* The watermark interrupt threshold (in bytes) */
 		uint32_t watermark_level;
-	} per_core_loggers[NUM_CORES], per_core_tracers[NUM_CORES];
+	} per_core_loggers[MAX_NUM_CORES], per_core_tracers[MAX_NUM_CORES];
 };
 
 /*
@@ -129,12 +173,12 @@ struct gxp_semaphores_descriptor {
 	 * bit map describing of all the semaphores in the list below that have
 	 * been unlocked but haven't been processed yet by the receiptient core.
 	 */
-	uint64_t woken_pending_semaphores[NUM_CORES];
+	uint64_t woken_pending_semaphores[MAX_NUM_CORES];
 	/*
 	 * A mapping of which doorbells to use as a wakeup signal source per
 	 * core.
 	 */
-	uint32_t wakeup_doorbells[NUM_CORES];
+	uint32_t wakeup_doorbells[MAX_NUM_CORES];
 	/* The number of items described in this region. */
 	uint32_t num_items;
 	/* The list of semaphores available for usage. */
@@ -216,7 +260,7 @@ struct gxp_cores_descriptor {
  */
 struct gxp_system_descriptor {
 	/* A device address for the application data descriptor. */
-	uint32_t app_descriptor_dev_addr[NUM_CORES];
+	uint32_t app_descriptor_dev_addr[MAX_NUM_CORES];
 	/* A device address for the watchdog descriptor. */
 	uint32_t watchdog_dev_addr;
 	/* A device address for the telemetry descriptor */
