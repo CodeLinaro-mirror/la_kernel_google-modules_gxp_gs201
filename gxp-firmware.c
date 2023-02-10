@@ -170,74 +170,91 @@ static int elf_load_segments(struct gxp_dev *gxp, const u8 *elf_data,
 }
 
 static int
-gxp_firmware_load_authenticated(struct gxp_dev *gxp, const struct firmware *fw,
-				const struct gxp_mapped_resource *buffer)
+gxp_firmware_authenticate(struct gxp_dev *gxp,
+			  const struct firmware *firmwares[GXP_NUM_CORES])
 {
-	const u8 *data = fw->data;
-	size_t size = fw->size;
+	const u8 *data;
+	size_t size;
 	void *header_vaddr;
+	struct gxp_mapped_resource *buffer;
 	dma_addr_t header_dma_addr;
+	int core;
 	int ret;
 
 	if (gxp_dsp_fw_auth_disable) {
 		dev_warn(gxp->dev,
 			 "DSP FW authentication disabled, skipping\n");
-		return elf_load_segments(gxp, data + FW_HEADER_SIZE,
-					 size - FW_HEADER_SIZE, buffer);
+		return 0;
 	}
 
 	if (!gxp->gsa_dev) {
 		dev_warn(
 			gxp->dev,
 			"No GSA device available, skipping firmware authentication\n");
-		return elf_load_segments(gxp, data + FW_HEADER_SIZE,
-					 size - FW_HEADER_SIZE, buffer);
+		return 0;
 	}
 
-	if ((size - FW_HEADER_SIZE) > buffer->size) {
-		dev_err(gxp->dev, "Firmware image does not fit (%zu > %llu)\n",
-			size - FW_HEADER_SIZE, buffer->size);
-		return -EINVAL;
-	}
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		data = firmwares[core]->data;
+		size = firmwares[core]->size;
+		buffer = &gxp->fwbufs[core];
 
-	dev_dbg(gxp->dev, "Authenticating firmware\n");
+		if ((size - FW_HEADER_SIZE) > buffer->size) {
+			dev_err(gxp->dev,
+				"Firmware image does not fit (%zu > %llu)\n",
+				size - FW_HEADER_SIZE, buffer->size);
+			ret = -EINVAL;
+			goto error;
+		}
 
-	/* Allocate coherent memory for the image header */
-	header_vaddr = dma_alloc_coherent(gxp->gsa_dev, FW_HEADER_SIZE,
-					  &header_dma_addr, GFP_KERNEL);
-	if (!header_vaddr) {
-		dev_err(gxp->dev,
-			"Failed to allocate coherent memory for header\n");
-		return -ENOMEM;
-	}
+		dev_dbg(gxp->dev, "Authenticating firmware of core%u\n", core);
 
-	/* Copy the header to GSA coherent memory */
-	memcpy(header_vaddr, data, FW_HEADER_SIZE);
+		/* Allocate coherent memory for the image header */
+		header_vaddr = dma_alloc_coherent(gxp->gsa_dev, FW_HEADER_SIZE,
+						  &header_dma_addr, GFP_KERNEL);
+		if (!header_vaddr) {
+			dev_err(gxp->dev,
+				"Failed to allocate coherent memory for header\n");
+			ret = -ENOMEM;
+			goto error;
+		}
 
-	/* Copy the firmware image to the carveout location, skipping the header */
-	memcpy_toio(buffer->vaddr, data + FW_HEADER_SIZE,
-		    size - FW_HEADER_SIZE);
+		/* Copy the header to GSA coherent memory */
+		memcpy(header_vaddr, data, FW_HEADER_SIZE);
 
-	dev_dbg(gxp->dev,
-		"Requesting GSA authentication. meta = %pad payload = %pap",
-		&header_dma_addr, &buffer->paddr);
+		/* Copy the firmware image to the carveout location, skipping the header */
+		memcpy_toio(buffer->vaddr, data + FW_HEADER_SIZE,
+			    size - FW_HEADER_SIZE);
 
-	ret = gsa_authenticate_image(gxp->gsa_dev, header_dma_addr,
-				     buffer->paddr);
-	if (ret) {
-		dev_err(gxp->dev, "GSA authentication failed: %d\n", ret);
-	} else {
 		dev_dbg(gxp->dev,
-			"Authentication succeeded, loading ELF segments\n");
-		ret = elf_load_segments(gxp, data + FW_HEADER_SIZE,
-					size - FW_HEADER_SIZE, buffer);
-		if (ret)
-			dev_err(gxp->dev, "ELF parsing failed (%d)\n", ret);
+			"Requesting GSA authentication. meta = %pad payload = %pap",
+			&header_dma_addr, &buffer->paddr);
+
+		ret = gsa_authenticate_image(gxp->gsa_dev, header_dma_addr,
+					     buffer->paddr);
+
+		dma_free_coherent(gxp->gsa_dev, FW_HEADER_SIZE, header_vaddr,
+				  header_dma_addr);
+
+		if (ret) {
+			dev_err(gxp->dev, "GSA authentication failed: %d\n",
+				ret);
+			memset_io(buffer->vaddr, 0, buffer->size);
+			goto error;
+		}
 	}
 
-	dma_free_coherent(gxp->gsa_dev, FW_HEADER_SIZE, header_vaddr,
-			  header_dma_addr);
+	return 0;
 
+error:
+	/*
+	 * Zero out firmware buffers if we got a authentication failure on any
+	 * core.
+	 */
+	for (core -= 1; core >= 0; core--) {
+		buffer = &gxp->fwbufs[core];
+		memset_io(buffer->vaddr, 0, buffer->size);
+	}
 	return ret;
 }
 
@@ -271,9 +288,11 @@ static int gxp_firmware_load(struct gxp_dev *gxp, uint core)
 	if (!gxp->firmwares[core])
 		return -ENODEV;
 
-	/* Authenticate and load firmware to System RAM */
-	ret = gxp_firmware_load_authenticated(gxp, gxp->firmwares[core],
-					      &gxp->fwbufs[core]);
+	/* Load firmware to System RAM */
+	ret = elf_load_segments(gxp,
+				gxp->firmwares[core]->data + FW_HEADER_SIZE,
+				gxp->firmwares[core]->size - FW_HEADER_SIZE,
+				&gxp->fwbufs[core]);
 	if (ret) {
 		dev_err(gxp->dev, "Unable to load elf file\n");
 		goto out_firmware_unload;
@@ -311,14 +330,6 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 	void __iomem *core_scratchpad_base;
 	int ctr;
 
-	/* Raise wakeup doorbell */
-	dev_notice(gxp->dev, "Raising doorbell %d interrupt\n",
-		   CORE_WAKEUP_DOORBELL);
-#ifndef CONFIG_GXP_GEM5
-	gxp_doorbell_set_listening_core(gxp, CORE_WAKEUP_DOORBELL, core);
-#endif
-	gxp_doorbell_set(gxp, CORE_WAKEUP_DOORBELL);
-
 	/* Wait for core to come up */
 	dev_notice(gxp->dev, "Waiting for core %u to power up...\n", core);
 	ctr = 1000;
@@ -348,7 +359,7 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 	 */
 	ctr = 5000;
 	offset = SCRATCHPAD_MSG_OFFSET(MSG_CORE_ALIVE);
-	usleep_range(500 * GXP_TIME_DELAY_FACTOR, 1000 * GXP_TIME_DELAY_FACTOR);
+	usleep_range(50 * GXP_TIME_DELAY_FACTOR, 60 * GXP_TIME_DELAY_FACTOR);
 	while (ctr--) {
 		if (readl(core_scratchpad_base + offset) == Q7_ALIVE_MAGIC)
 			break;
@@ -361,21 +372,20 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 	}
 	dev_notice(gxp->dev, "Core %u is alive!\n", core);
 
-#ifndef CONFIG_GXP_GEM5
+#if !IS_ENABLED(CONFIG_GXP_GEM5)
 	/*
-	 * Currently, the hello_world FW reads the INT_MASK0 register
-	 * (written by the driver) to validate TOP access. The value
-	 * read is echoed back by the FW to offset MSG_TOP_ACCESS_OK in
-	 * the scratchpad space, which must be compared to the value
-	 * written in the INT_MASK0 register by the driver for
-	 * confirmation.
+	 * FW reads the INT_MASK0 register (written by the driver) to
+	 * validate TOP access. The value read is echoed back by the FW to
+	 * offset MSG_TOP_ACCESS_OK in the scratchpad space, which must be
+	 * compared to the value written in the INT_MASK0 register by the
+	 * driver for confirmation.
 	 * On Gem5, FW will start early when lpm is up. This behavior will
-	 * affect the order of reading/writing INT_MASK0, so ignore this
-	 * handshaking in Gem5.
+	 * affect the order of reading/writing INT_MASK0, so ignore these
+	 * handshakes in Gem5.
 	 */
 	ctr = 1000;
 	offset = SCRATCHPAD_MSG_OFFSET(MSG_TOP_ACCESS_OK);
-	expected_top_value = BIT(0);
+	expected_top_value = BIT(CORE_WAKEUP_DOORBELL(core));
 	while (ctr--) {
 		if (readl(core_scratchpad_base + offset) == expected_top_value)
 			break;
@@ -386,7 +396,7 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 		return -EIO;
 	}
 	dev_notice(gxp->dev, "TOP access from core %u successful!\n", core);
-#endif  // !CONFIG_GXP_GEM5
+#endif
 
 	/* Stop bus performance monitors */
 	gxp_bpm_stop(gxp, core);
@@ -450,11 +460,24 @@ static ssize_t load_dsp_firmware_store(struct device *dev,
 	int ret;
 	int core;
 
+	/*
+	 * Lock the VD semaphore to ensure no core is executing the firmware
+	 * while requesting new firmware.
+	 */
+	down_read(&gxp->vd_semaphore);
+
+	if (gxp->firmware_running) {
+		dev_warn(dev, "Cannot update firmware when any core is running\n");
+		ret = -EBUSY;
+		goto out;
+	}
+
 	name_buf = fw_name_from_attr_buf(buf);
 	if (IS_ERR(name_buf)) {
 		dev_err(gxp->dev, "Invalid firmware prefix requested: %s\n",
 			buf);
-		return PTR_ERR(name_buf);
+		ret = PTR_ERR(name_buf);
+		goto out;
 	}
 
 	mutex_lock(&gxp->dsp_firmware_lock);
@@ -463,19 +486,15 @@ static ssize_t load_dsp_firmware_store(struct device *dev,
 
 	ret = request_dsp_firmware(gxp, name_buf, firmwares);
 	if (ret) {
-		mutex_unlock(&gxp->dsp_firmware_lock);
 		dev_err(gxp->dev,
 			"Failed to request firmwares with names \"%sX\" (ret=%d)\n",
 			name_buf, ret);
-		kfree(name_buf);
-		return ret;
+		goto err_request_firmware;
 	}
 
-	/*
-	 * Lock the VD semaphore to make sure no new firmware is started while
-	 * changing out the images in `gxp->firmwares`
-	 */
-	down_read(&gxp->vd_semaphore);
+	ret = gxp_firmware_authenticate(gxp, firmwares);
+	if (ret)
+		goto err_authenticate_firmware;
 
 	for (core = 0; core < GXP_NUM_CORES; core++) {
 		if (gxp->firmwares[core])
@@ -486,10 +505,19 @@ static ssize_t load_dsp_firmware_store(struct device *dev,
 	kfree(gxp->firmware_name);
 	gxp->firmware_name = name_buf;
 
-	up_read(&gxp->vd_semaphore);
 	mutex_unlock(&gxp->dsp_firmware_lock);
-
+out:
+	up_read(&gxp->vd_semaphore);
 	return count;
+
+err_authenticate_firmware:
+	for (core = 0; core < GXP_NUM_CORES; core++)
+		release_firmware(firmwares[core]);
+err_request_firmware:
+	kfree(name_buf);
+	mutex_unlock(&gxp->dsp_firmware_lock);
+	up_read(&gxp->vd_semaphore);
+	return ret;
 }
 
 static DEVICE_ATTR_RW(load_dsp_firmware);
@@ -613,26 +641,40 @@ void gxp_fw_destroy(struct gxp_dev *gxp)
 int gxp_firmware_request_if_needed(struct gxp_dev *gxp)
 {
 	int ret = 0;
+	uint core;
 
 	mutex_lock(&gxp->dsp_firmware_lock);
 
-	if (!gxp->is_firmware_requested) {
-		ret = request_dsp_firmware(gxp, DSP_FIRMWARE_DEFAULT_PREFIX,
-					   gxp->firmwares);
-		if (!ret)
-			gxp->is_firmware_requested = true;
-	}
+	if (gxp->is_firmware_requested)
+		goto out;
 
+	ret = request_dsp_firmware(gxp, DSP_FIRMWARE_DEFAULT_PREFIX,
+				   gxp->firmwares);
+	if (ret)
+		goto out;
+
+	ret = gxp_firmware_authenticate(gxp, gxp->firmwares);
+	if (ret)
+		goto err_authenticate_firmware;
+
+	gxp->is_firmware_requested = true;
+
+out:
 	mutex_unlock(&gxp->dsp_firmware_lock);
+	return ret;
 
+err_authenticate_firmware:
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		release_firmware(gxp->firmwares[core]);
+		gxp->firmwares[core] = NULL;
+	}
+	mutex_unlock(&gxp->dsp_firmware_lock);
 	return ret;
 }
 
-int gxp_firmware_run(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
-		     uint virt_core, uint core)
+static int gxp_firmware_setup(struct gxp_dev *gxp, uint core)
 {
 	int ret = 0;
-	struct work_struct *work;
 
 	if (gxp->firmware_running & BIT(core)) {
 		dev_err(gxp->dev, "Firmware is already running on core %u\n",
@@ -649,35 +691,46 @@ int gxp_firmware_run(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 	/* Mark this as a cold boot */
 	gxp_firmware_set_boot_mode(gxp, core, GXP_BOOT_MODE_REQUEST_COLD_BOOT);
 
-#ifdef CONFIG_GXP_GEM5
-	/*
-	 * GEM5 starts firmware after LPM is programmed, so we need to call
-	 * gxp_doorbell_set_listening_core here to set GXP_REG_COMMON_INT_MASK_0
-	 * first to enable the firmware hadnshaking.
-	 */
-	gxp_doorbell_set_listening_core(gxp, CORE_WAKEUP_DOORBELL, core);
-#endif
 	ret = gxp_firmware_setup_hw_after_block_off(gxp, core,
 						    /*verbose=*/true);
 	if (ret) {
 		dev_err(gxp->dev, "Failed to power up core %u\n", core);
-		goto out_firmware_unload;
+		gxp_firmware_unload(gxp, core);
 	}
 
-	/* Switch PLL_CON0_NOC_USER MUX to the normal state to guarantee LPM works */
-	gxp_pm_force_cmu_noc_user_mux_normal(gxp);
+	return ret;
+}
+
+static void gxp_firmware_wakeup_cores(struct gxp_dev *gxp, uint core_list)
+{
+	uint core;
+
+	/* Raise wakeup doorbell */
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		if (!(core_list & BIT(core)))
+			continue;
+#if !IS_ENABLED(CONFIG_GXP_GEM5)
+		gxp_doorbell_enable_for_core(gxp, CORE_WAKEUP_DOORBELL(core),
+					     core);
+#endif
+		gxp_doorbell_set(gxp, CORE_WAKEUP_DOORBELL(core));
+	}
+}
+
+static int gxp_firmware_finish_startup(struct gxp_dev *gxp,
+				       struct gxp_virtual_device *vd,
+				       uint virt_core, uint core)
+{
+	int ret;
+	struct work_struct *work;
+
 	ret = gxp_firmware_handshake(gxp, core);
 	if (ret) {
 		dev_err(gxp->dev, "Firmware handshake failed on core %u\n",
 			core);
 		gxp_pm_core_off(gxp, core);
-		goto out_check_noc_user_mux;
+		goto out_firmware_unload;
 	}
-	/*
-	 * Check if we need to set PLL_CON0_NOC_USER MUX to low state for
-	 * AUR_READY requested state.
-	 */
-	gxp_pm_check_cmu_noc_user_mux(gxp);
 
 	/* Initialize mailbox */
 	gxp->mailbox_mgr->mailboxes[core] =
@@ -705,22 +758,14 @@ int gxp_firmware_run(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 
 	return ret;
 
-out_check_noc_user_mux:
-	gxp_pm_check_cmu_noc_user_mux(gxp);
 out_firmware_unload:
 	gxp_firmware_unload(gxp, core);
 	return ret;
 }
 
-int gxp_firmware_setup_hw_after_block_off(struct gxp_dev *gxp, uint core,
-					  bool verbose)
-{
-	gxp_program_reset_vector(gxp, core, verbose);
-	return gxp_pm_core_on(gxp, core, verbose);
-}
-
-void gxp_firmware_stop(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
-		       uint virt_core, uint core)
+static void gxp_firmware_stop_core(struct gxp_dev *gxp,
+				   struct gxp_virtual_device *vd,
+				   uint virt_core, uint core)
 {
 	if (!(gxp->firmware_running & BIT(core)))
 		dev_err(gxp->dev, "Firmware is not running on core %u\n", core);
@@ -739,6 +784,110 @@ void gxp_firmware_stop(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 	if (vd->state == GXP_VD_RUNNING)
 		gxp_pm_core_off(gxp, core);
 	gxp_firmware_unload(gxp, core);
+}
+
+int gxp_firmware_run(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
+		     uint core_list)
+{
+	int ret;
+	uint core, virt_core;
+	uint failed_cores = 0;
+	int failed_ret;
+
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		if (core_list & BIT(core)) {
+			ret = gxp_firmware_setup(gxp, core);
+			if (ret) {
+				failed_cores |= BIT(core);
+				failed_ret = ret;
+				dev_err(gxp->dev, "Failed to run firmware on core %u\n",
+					core);
+			}
+		}
+	}
+	if (failed_cores != 0) {
+		/*
+		 * Shut down the cores which call `gxp_firmware_setup`
+		 * successfully
+		 */
+		for (core = 0; core < GXP_NUM_CORES; core++) {
+			if (core_list & BIT(core)) {
+				if (!(failed_cores & BIT(core))) {
+					gxp_pm_core_off(gxp, core);
+					gxp_firmware_unload(gxp, core);
+				}
+			}
+		}
+		return failed_ret;
+	}
+#if IS_ENABLED(CONFIG_GXP_GEM5)
+	/*
+	 * GEM5 starts firmware after LPM is programmed, so we need to call
+	 * gxp_doorbell_enable_for_core here to set GXP_REG_COMMON_INT_MASK_0
+	 * first to enable the firmware handshakes.
+	 */
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		if (!(core_list & BIT(core)))
+			continue;
+		gxp_doorbell_enable_for_core(gxp, CORE_WAKEUP_DOORBELL(core),
+					     core);
+	}
+#endif
+	/* Switch clock mux to the normal state to guarantee LPM works */
+	gxp_pm_force_clkmux_normal(gxp);
+	gxp_firmware_wakeup_cores(gxp, core_list);
+	virt_core = 0;
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		if (core_list & BIT(core)) {
+			ret = gxp_firmware_finish_startup(gxp, vd, virt_core,
+							  core);
+			if (ret) {
+				failed_cores |= BIT(core);
+				dev_err(gxp->dev,
+					"Failed to run firmware on core %u\n",
+					core);
+			}
+			virt_core++;
+		}
+	}
+
+	if (failed_cores != 0) {
+		virt_core = 0;
+		for (core = 0; core < GXP_NUM_CORES; core++) {
+			if (core_list & BIT(core)) {
+				if (!(failed_cores & BIT(core))) {
+					gxp_firmware_stop_core(gxp, vd,
+							       virt_core, core);
+				}
+				virt_core++;
+			}
+		}
+	}
+	/* Check if we need to set clock mux to low state as requested */
+	gxp_pm_resume_clkmux(gxp);
+
+	return ret;
+}
+
+int gxp_firmware_setup_hw_after_block_off(struct gxp_dev *gxp, uint core,
+					  bool verbose)
+{
+	gxp_program_reset_vector(gxp, core, verbose);
+	return gxp_pm_core_on(gxp, core, verbose);
+}
+
+
+void gxp_firmware_stop(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
+		       uint core_list)
+{
+	uint core, virt_core = 0;
+
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		if (core_list & BIT(core)) {
+			gxp_firmware_stop_core(gxp, vd, virt_core, core);
+			virt_core++;
+		}
+	}
 }
 
 void gxp_firmware_set_boot_mode(struct gxp_dev *gxp, uint core, u32 mode)

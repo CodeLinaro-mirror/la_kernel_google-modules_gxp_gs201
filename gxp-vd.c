@@ -159,56 +159,81 @@ void gxp_vd_release(struct gxp_virtual_device *vd)
 	kfree(vd);
 }
 
-static void map_telemetry_buffers(struct gxp_dev *gxp,
+static int map_telemetry_buffers(struct gxp_dev *gxp,
 				  struct gxp_virtual_device *vd, uint virt_core,
 				  uint core)
 {
-	if (gxp->telemetry_mgr->logging_buff_data)
-		gxp_dma_map_allocated_coherent_buffer(
-			gxp,
-			gxp->telemetry_mgr->logging_buff_data->buffers[core],
-			vd, BIT(virt_core),
-			gxp->telemetry_mgr->logging_buff_data->size,
-			gxp->telemetry_mgr->logging_buff_data
-				->buffer_daddrs[core],
-			0);
-	if (gxp->telemetry_mgr->tracing_buff_data)
-		gxp_dma_map_allocated_coherent_buffer(
-			gxp,
-			gxp->telemetry_mgr->tracing_buff_data->buffers[core],
-			vd, BIT(virt_core),
-			gxp->telemetry_mgr->tracing_buff_data->size,
-			gxp->telemetry_mgr->tracing_buff_data
-				->buffer_daddrs[core],
-			0);
+	int ret = 0;
+	struct buffer_data *buff_data;
+
+	mutex_lock(&gxp->telemetry_mgr->lock);
+
+	/* Map logging buffers if logging is enabled */
+	buff_data = gxp->telemetry_mgr->logging_buff_data;
+	if (buff_data && buff_data->is_enabled) {
+		ret = gxp_dma_map_allocated_coherent_buffer(
+			gxp, buff_data->buffers[core], vd, BIT(virt_core),
+			buff_data->size, buff_data->buffer_daddrs[core], 0);
+		/* Don't bother checking tracing if logging fails */
+		if (ret)
+			goto out;
+	}
+
+	/* Map tracing buffers if tracing is enabled */
+	buff_data = gxp->telemetry_mgr->tracing_buff_data;
+	if (buff_data && buff_data->is_enabled) {
+		ret = gxp_dma_map_allocated_coherent_buffer(
+			gxp, buff_data->buffers[core], vd, BIT(virt_core),
+			buff_data->size, buff_data->buffer_daddrs[core], 0);
+		/* If tracing fails, unmap logging if it was enabled */
+		if (ret) {
+			buff_data = gxp->telemetry_mgr->logging_buff_data;
+			if (buff_data && buff_data->is_enabled)
+				gxp_dma_unmap_allocated_coherent_buffer(
+					gxp, vd, BIT(virt_core),
+					buff_data->size,
+					buff_data->buffer_daddrs[core]);
+		}
+	}
+
+out:
+	mutex_unlock(&gxp->telemetry_mgr->lock);
+
+	return ret;
 }
 
 static void unmap_telemetry_buffers(struct gxp_dev *gxp,
 				    struct gxp_virtual_device *vd,
 				    uint virt_core, uint core)
 {
-	if (gxp->telemetry_mgr->logging_buff_data)
+	struct buffer_data *buff_data;
+
+	mutex_lock(&gxp->telemetry_mgr->lock);
+
+	buff_data = gxp->telemetry_mgr->logging_buff_data;
+	if (buff_data && buff_data->is_enabled)
 		gxp_dma_unmap_allocated_coherent_buffer(
-			gxp, vd, BIT(virt_core),
-			gxp->telemetry_mgr->logging_buff_data->size,
-			gxp->telemetry_mgr->logging_buff_data
-				->buffer_daddrs[core]);
-	if (gxp->telemetry_mgr->tracing_buff_data)
+			gxp, vd, BIT(virt_core), buff_data->size,
+			buff_data->buffer_daddrs[core]);
+
+	buff_data = gxp->telemetry_mgr->tracing_buff_data;
+	if (buff_data && buff_data->is_enabled)
 		gxp_dma_unmap_allocated_coherent_buffer(
-			gxp, vd, BIT(virt_core),
-			gxp->telemetry_mgr->tracing_buff_data->size,
-			gxp->telemetry_mgr->tracing_buff_data
-				->buffer_daddrs[core]);
+			gxp, vd, BIT(virt_core), buff_data->size,
+			buff_data->buffer_daddrs[core]);
+
+	mutex_unlock(&gxp->telemetry_mgr->lock);
 }
 
-static void map_debug_dump_buffer(struct gxp_dev *gxp,
-				  struct gxp_virtual_device *vd, uint virt_core,
-				  uint core)
+static int map_debug_dump_buffer(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd, uint virt_core,
+				 uint core)
 {
+	/* If debug-dump is not enabled, nothing to map */
 	if (!gxp->debug_dump_mgr)
-		return;
+		return 0;
 
-	gxp_dma_map_allocated_coherent_buffer(
+	return gxp_dma_map_allocated_coherent_buffer(
 		gxp, gxp->debug_dump_mgr->buf.vaddr, vd, BIT(virt_core),
 		gxp->debug_dump_mgr->buf.size, gxp->debug_dump_mgr->buf.daddr,
 		0);
@@ -260,61 +285,61 @@ int gxp_vd_start(struct gxp_virtual_device *vd)
 		if (core_list & BIT(core)) {
 			gxp->core_to_vd[core] = vd;
 			cores_remaining--;
-			gxp_dma_domain_attach_device(gxp, vd, virt_core, core);
-			gxp_dma_map_core_resources(gxp, vd, virt_core, core);
-			map_telemetry_buffers(gxp, vd, virt_core, core);
-			map_debug_dump_buffer(gxp, vd, virt_core, core);
-			ret = gxp_firmware_run(gxp, vd, virt_core, core);
-			if (ret) {
-				dev_err(gxp->dev, "Failed to run firmware on core %u\n",
-					core);
-				/*
-				 * out_vd_stop will only clean up the cores that
-				 * had their firmware start successfully, so we
-				 * need to clean up `core` here.
-				 */
-				unmap_debug_dump_buffer(gxp, vd, virt_core,
-							core);
-				unmap_telemetry_buffers(gxp, vd, virt_core,
-							core);
-				gxp_dma_unmap_core_resources(gxp, vd, virt_core,
-							     core);
-				gxp_dma_domain_detach_device(gxp, vd,
-							     virt_core);
-				gxp->core_to_vd[core] = NULL;
-				goto out_vd_stop;
-			}
+			ret = gxp_dma_domain_attach_device(gxp, vd, virt_core,
+							   core);
+			if (ret)
+				goto err_clean_all_cores;
+			ret = gxp_dma_map_core_resources(gxp, vd, virt_core,
+							 core);
+			if (ret)
+				goto err_detach_domain;
+			ret = map_telemetry_buffers(gxp, vd, virt_core, core);
+			if (ret)
+				goto err_unmap_res;
+			ret = map_debug_dump_buffer(gxp, vd, virt_core, core);
+			if (ret)
+				goto err_unmap_telem;
 			virt_core++;
 		}
 	}
 
-	if (cores_remaining != 0) {
-		dev_err(gxp->dev,
-			"Internal error: Failed to start %u requested cores. %u cores remaining\n",
-			vd->num_cores, cores_remaining);
-		/*
-		 * Should never reach here. Previously verified that enough
-		 * cores are available.
-		 */
-		WARN_ON(true);
-		ret = -EIO;
-		goto out_vd_stop;
-	}
+	ret = gxp_firmware_run(gxp, vd, core_list);
+	if (ret)
+		goto err_clean_all_cores;
+
 	vd->state = GXP_VD_RUNNING;
-
 	return ret;
 
-out_vd_stop:
-	gxp_vd_stop(vd);
-	return ret;
+err_unmap_telem:
+	unmap_telemetry_buffers(gxp, vd, virt_core, core);
+err_unmap_res:
+	gxp_dma_unmap_core_resources(gxp, vd, virt_core, core);
+err_detach_domain:
+	gxp_dma_domain_detach_device(gxp, vd, virt_core);
+err_clean_all_cores:
+	gxp->core_to_vd[core] = NULL;
+	virt_core--;
+	while (core > 0) {
+		core--;
+		if (core_list & BIT(core)) {
+			unmap_debug_dump_buffer(gxp, vd, virt_core, core);
+			unmap_telemetry_buffers(gxp, vd, virt_core, core);
+			gxp_dma_unmap_core_resources(gxp, vd, virt_core, core);
+			gxp_dma_domain_detach_device(gxp, vd, virt_core);
+			gxp->core_to_vd[core] = NULL;
+			virt_core--;
+		}
+	}
+	gxp_fw_data_destroy_app(gxp, vd->fw_app);
 
+	return ret;
 }
 
 /* Caller must hold gxp->vd_semaphore for writing */
 void gxp_vd_stop(struct gxp_virtual_device *vd)
 {
 	struct gxp_dev *gxp = vd->gxp;
-	uint core;
+	uint core, core_list = 0;
 	uint virt_core = 0;
 	uint lpm_state;
 
@@ -332,9 +357,14 @@ void gxp_vd_stop(struct gxp_virtual_device *vd)
 		}
 	}
 
+	for (core = 0; core < GXP_NUM_CORES; core++)
+		if (gxp->core_to_vd[core] == vd)
+			core_list |= BIT(core);
+
+	gxp_firmware_stop(gxp, vd, core_list);
+
 	for (core = 0; core < GXP_NUM_CORES; core++) {
 		if (gxp->core_to_vd[core] == vd) {
-			gxp_firmware_stop(gxp, vd, virt_core, core);
 			unmap_debug_dump_buffer(gxp, vd, virt_core, core);
 			unmap_telemetry_buffers(gxp, vd, virt_core, core);
 			gxp_dma_unmap_core_resources(gxp, vd, virt_core, core);
@@ -369,7 +399,7 @@ void gxp_vd_suspend(struct gxp_virtual_device *vd)
 			"Attempt to suspend a virtual device twice\n");
 		return;
 	}
-	gxp_pm_force_cmu_noc_user_mux_normal(gxp);
+	gxp_pm_force_clkmux_normal(gxp);
 	/*
 	 * Start the suspend process for all of this VD's cores without waiting
 	 * for completion.
@@ -432,7 +462,7 @@ void gxp_vd_suspend(struct gxp_virtual_device *vd)
 			gxp_pm_get_blk_switch_count(gxp);
 		vd->state = GXP_VD_SUSPENDED;
 	}
-	gxp_pm_check_cmu_noc_user_mux(gxp);
+	gxp_pm_resume_clkmux(gxp);
 }
 
 /*
@@ -456,7 +486,7 @@ int gxp_vd_resume(struct gxp_virtual_device *vd)
 			"Attempt to resume a virtual device which was not suspended\n");
 		return -EBUSY;
 	}
-	gxp_pm_force_cmu_noc_user_mux_normal(gxp);
+	gxp_pm_force_clkmux_normal(gxp);
 	curr_blk_switch_count = gxp_pm_get_blk_switch_count(gxp);
 	/*
 	 * Start the resume process for all of this VD's cores without waiting
@@ -533,7 +563,7 @@ int gxp_vd_resume(struct gxp_virtual_device *vd)
 	} else {
 		vd->state = GXP_VD_RUNNING;
 	}
-	gxp_pm_check_cmu_noc_user_mux(gxp);
+	gxp_pm_resume_clkmux(gxp);
 	return ret;
 }
 

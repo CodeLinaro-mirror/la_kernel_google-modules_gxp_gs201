@@ -13,6 +13,7 @@
 #include <linux/cred.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/genalloc.h>
 #include <linux/kthread.h>
@@ -49,6 +50,8 @@
 #include "gxp-vd.h"
 #include "gxp-wakelock.h"
 #include "gxp.h"
+
+static struct gxp_dev *gxp_debug_pointer;
 
 #define __wait_event_lock_irq_timeout_exclusive(wq_head, condition, lock,      \
 						timeout, state)                \
@@ -182,6 +185,11 @@ static int gxp_release(struct inode *inode, struct file *file)
 	 */
 	if (!client)
 		return 0;
+
+	if (client->enabled_telemetry_logging)
+		gxp_telemetry_disable(client->gxp, GXP_TELEMETRY_TYPE_LOGGING);
+	if (client->enabled_telemetry_tracing)
+		gxp_telemetry_disable(client->gxp, GXP_TELEMETRY_TYPE_TRACING);
 
 	mutex_lock(&client->gxp->client_list_lock);
 	list_del(&client->list_entry);
@@ -442,7 +450,7 @@ gxp_mailbox_command_compat(struct gxp_client *client,
 		&client->vd->mailbox_resp_queues[virt_core].queue,
 		&client->vd->mailbox_resp_queues[virt_core].lock,
 		&client->vd->mailbox_resp_queues[virt_core].waitq,
-		gxp_power_state, memory_power_state, true,
+		gxp_power_state, memory_power_state, false,
 		client->mb_eventfds[virt_core]);
 	if (ret) {
 		dev_err(gxp->dev, "Failed to enqueue mailbox command (ret=%d)\n",
@@ -475,7 +483,7 @@ static int gxp_mailbox_command(struct gxp_client *client,
 	int virt_core, phys_core;
 	int ret = 0;
 	uint gxp_power_state, memory_power_state;
-	bool requested_aggressor = false;
+	bool requested_low_clkmux = false;
 
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf))) {
 		dev_err(gxp->dev,
@@ -497,6 +505,18 @@ static int gxp_mailbox_command(struct gxp_client *client,
 		dev_err(gxp->dev, "Requested memory power state is invalid\n");
 		return -EINVAL;
 	}
+
+	if (ibuf.gxp_power_state == GXP_POWER_STATE_READY) {
+		dev_warn_once(
+			gxp->dev,
+			"GXP_POWER_STATE_READY is deprecated, please set GXP_POWER_LOW_FREQ_CLKMUX with GXP_POWER_STATE_UUD state");
+		ibuf.gxp_power_state = GXP_POWER_STATE_UUD;
+	}
+
+	if(ibuf.power_flags & GXP_POWER_NON_AGGRESSOR)
+		dev_warn_once(
+			gxp->dev,
+			"GXP_POWER_NON_AGGRESSOR is deprecated, no operation here");
 
 	/* Caller must hold VIRTUAL_DEVICE wakelock */
 	down_read(&client->semaphore);
@@ -545,14 +565,14 @@ static int gxp_mailbox_command(struct gxp_client *client,
 	cmd.buffer_descriptor = buffer;
 	gxp_power_state = aur_state_array[ibuf.gxp_power_state];
 	memory_power_state = aur_memory_state_array[ibuf.memory_power_state];
-	requested_aggressor = (ibuf.power_flags & GXP_POWER_NON_AGGRESSOR) == 0;
+	requested_low_clkmux = (ibuf.power_flags & GXP_POWER_LOW_FREQ_CLKMUX) != 0;
 
 	ret = gxp_mailbox_execute_cmd_async(
 		gxp->mailbox_mgr->mailboxes[phys_core], &cmd,
 		&client->vd->mailbox_resp_queues[virt_core].queue,
 		&client->vd->mailbox_resp_queues[virt_core].lock,
 		&client->vd->mailbox_resp_queues[virt_core].waitq,
-		gxp_power_state, memory_power_state, requested_aggressor,
+		gxp_power_state, memory_power_state, requested_low_clkmux,
 		client->mb_eventfds[virt_core]);
 	if (ret) {
 		dev_err(gxp->dev, "Failed to enqueue mailbox command (ret=%d)\n",
@@ -974,6 +994,7 @@ static int gxp_enable_telemetry(struct gxp_client *client,
 {
 	struct gxp_dev *gxp = client->gxp;
 	__u8 type;
+	int ret;
 
 	if (copy_from_user(&type, argp, sizeof(type)))
 		return -EFAULT;
@@ -982,13 +1003,25 @@ static int gxp_enable_telemetry(struct gxp_client *client,
 	    type != GXP_TELEMETRY_TYPE_TRACING)
 		return -EINVAL;
 
-	return gxp_telemetry_enable(gxp, type);
+	ret = gxp_telemetry_enable(gxp, type);
+
+	/*
+	 * Record what telemetry types this client enabled so they can be
+	 * cleaned-up if the client closes without disabling them.
+	 */
+	if (!ret && type == GXP_TELEMETRY_TYPE_LOGGING)
+		client->enabled_telemetry_logging = true;
+	if (!ret && type == GXP_TELEMETRY_TYPE_TRACING)
+		client->enabled_telemetry_tracing = true;
+
+	return ret;
 }
 
 static int gxp_disable_telemetry(struct gxp_client *client, __u8 __user *argp)
 {
 	struct gxp_dev *gxp = client->gxp;
 	__u8 type;
+	int ret;
 
 	if (copy_from_user(&type, argp, sizeof(type)))
 		return -EFAULT;
@@ -997,7 +1030,14 @@ static int gxp_disable_telemetry(struct gxp_client *client, __u8 __user *argp)
 	    type != GXP_TELEMETRY_TYPE_TRACING)
 		return -EINVAL;
 
-	return gxp_telemetry_disable(gxp, type);
+	ret = gxp_telemetry_disable(gxp, type);
+
+	if (!ret && type == GXP_TELEMETRY_TYPE_LOGGING)
+		client->enabled_telemetry_logging = false;
+	if (!ret && type == GXP_TELEMETRY_TYPE_TRACING)
+		client->enabled_telemetry_tracing = false;
+
+	return ret;
 }
 
 static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
@@ -1051,9 +1091,8 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 		goto out;
 	}
 
-	if (client->tpu_mbx_allocated) {
-		dev_err(gxp->dev, "%s: Mappings already exist for TPU mailboxes\n",
-			__func__);
+	if (client->tpu_file) {
+		dev_err(gxp->dev, "Mappings already exist for TPU mailboxes");
 		ret = -EBUSY;
 		goto out_free;
 	}
@@ -1066,8 +1105,28 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 				     ALLOCATE_EXTERNAL_MAILBOX, &gxp_tpu_info,
 				     mbx_info);
 	if (ret) {
-		dev_err(gxp->dev, "%s: Failed to allocate ext tpu mailboxes %d\n",
-			__func__, ret);
+		dev_err(gxp->dev, "Failed to allocate ext TPU mailboxes %d",
+			ret);
+		goto out_free;
+	}
+	/*
+	 * If someone is attacking us through this interface -
+	 * it's possible that ibuf.tpu_fd here is already a different file from
+	 * the one passed to edgetpu_ext_driver_cmd() (if the runtime closes the
+	 * FD and opens another file exactly between the TPU driver call above
+	 * and the fget below).
+	 * But the worst consequence of this attack is we fget() ourselves (GXP
+	 * FD), which only leads to memory leak (because the file object has a
+	 * reference to itself). The race is also hard to hit so we don't insist
+	 * on preventing it.
+	 */
+	client->tpu_file = fget(ibuf.tpu_fd);
+	if (!client->tpu_file) {
+		edgetpu_ext_driver_cmd(gxp->tpu_dev.dev,
+				       EDGETPU_EXTERNAL_CLIENT_TYPE_DSP,
+				       FREE_EXTERNAL_MAILBOX, &gxp_tpu_info,
+				       NULL);
+		ret = -EINVAL;
 		goto out_free;
 	}
 	/* Align queue size to page size for iommu map. */
@@ -1077,8 +1136,9 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 	ret = gxp_dma_map_tpu_buffer(gxp, client->vd, virtual_core_list,
 				     phys_core_list, mbx_info);
 	if (ret) {
-		dev_err(gxp->dev, "%s: failed to map TPU mailbox buffer %d\n",
-			__func__, ret);
+		dev_err(gxp->dev, "Failed to map TPU mailbox buffer %d", ret);
+		fput(client->tpu_file);
+		client->tpu_file = NULL;
 		edgetpu_ext_driver_cmd(gxp->tpu_dev.dev,
 				       EDGETPU_EXTERNAL_CLIENT_TYPE_DSP,
 				       FREE_EXTERNAL_MAILBOX, &gxp_tpu_info,
@@ -1089,7 +1149,6 @@ static int gxp_map_tpu_mbx_queue(struct gxp_client *client,
 	client->mbx_desc.virt_core_list = virtual_core_list;
 	client->mbx_desc.cmdq_size = mbx_info->cmdq_size;
 	client->mbx_desc.respq_size = mbx_info->respq_size;
-	client->tpu_mbx_allocated = true;
 
 out_free:
 	kfree(mbx_info);
@@ -1126,9 +1185,8 @@ static int gxp_unmap_tpu_mbx_queue(struct gxp_client *client,
 		goto out;
 	}
 
-	if (!client->tpu_mbx_allocated) {
-		dev_err(gxp->dev, "%s: No mappings exist for TPU mailboxes\n",
-			__func__);
+	if (!client->tpu_file) {
+		dev_err(gxp->dev, "No mappings exist for TPU mailboxes");
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1136,16 +1194,11 @@ static int gxp_unmap_tpu_mbx_queue(struct gxp_client *client,
 	gxp_dma_unmap_tpu_buffer(gxp, client->vd, client->mbx_desc);
 
 	gxp_tpu_info.tpu_fd = ibuf.tpu_fd;
-	ret = edgetpu_ext_driver_cmd(gxp->tpu_dev.dev,
-				     EDGETPU_EXTERNAL_CLIENT_TYPE_DSP,
-				     FREE_EXTERNAL_MAILBOX, &gxp_tpu_info,
-				     NULL);
-	if (ret) {
-		dev_err(gxp->dev, "%s: Failed to free ext tpu mailboxes %d\n",
-			__func__, ret);
-		goto out;
-	}
-	client->tpu_mbx_allocated = false;
+	edgetpu_ext_driver_cmd(gxp->tpu_dev.dev,
+			       EDGETPU_EXTERNAL_CLIENT_TYPE_DSP,
+			       FREE_EXTERNAL_MAILBOX, &gxp_tpu_info, NULL);
+	fput(client->tpu_file);
+	client->tpu_file = NULL;
 
 out:
 	up_write(&client->semaphore);
@@ -1254,6 +1307,13 @@ static int gxp_acquire_wake_lock_compat(
 		return -EINVAL;
 	}
 
+	if (ibuf.gxp_power_state == GXP_POWER_STATE_READY) {
+		dev_warn_once(
+			gxp->dev,
+			"GXP_POWER_STATE_READY is deprecated, please set GXP_POWER_LOW_FREQ_CLKMUX with GXP_POWER_STATE_UUD state");
+		ibuf.gxp_power_state = GXP_POWER_STATE_UUD;
+	}
+
 	down_write(&client->semaphore);
 	if ((ibuf.components_to_wake & WAKELOCK_VIRTUAL_DEVICE) &&
 	    (!client->vd)) {
@@ -1324,12 +1384,12 @@ static int gxp_acquire_wake_lock_compat(
 	}
 
 	gxp_pm_update_requested_power_states(
-		gxp, client->requested_power_state, client->requested_aggressor,
-		aur_state_array[ibuf.gxp_power_state], true,
+		gxp, client->requested_power_state, client->requested_low_clkmux,
+		aur_state_array[ibuf.gxp_power_state], false,
 		client->requested_memory_power_state,
 		aur_memory_state_array[ibuf.memory_power_state]);
 	client->requested_power_state = aur_state_array[ibuf.gxp_power_state];
-	client->requested_aggressor = true;
+	client->requested_low_clkmux = false;
 	client->requested_memory_power_state =
 		aur_memory_state_array[ibuf.memory_power_state];
 out:
@@ -1360,7 +1420,7 @@ static int gxp_acquire_wake_lock(struct gxp_client *client,
 	struct gxp_dev *gxp = client->gxp;
 	struct gxp_acquire_wakelock_ioctl ibuf;
 	bool acquired_block_wakelock = false;
-	bool requested_aggressor = false;
+	bool requested_low_clkmux = false;
 	int ret = 0;
 
 	if (copy_from_user(&ibuf, argp, sizeof(ibuf)))
@@ -1384,6 +1444,18 @@ static int gxp_acquire_wake_lock(struct gxp_client *client,
 			ibuf.memory_power_state);
 		return -EINVAL;
 	}
+
+	if (ibuf.gxp_power_state == GXP_POWER_STATE_READY) {
+		dev_warn_once(
+			gxp->dev,
+			"GXP_POWER_STATE_READY is deprecated, please set GXP_POWER_LOW_FREQ_CLKMUX with GXP_POWER_STATE_UUD state");
+		ibuf.gxp_power_state = GXP_POWER_STATE_UUD;
+	}
+
+	if(ibuf.flags & GXP_POWER_NON_AGGRESSOR)
+		dev_warn_once(
+			gxp->dev,
+			"GXP_POWER_NON_AGGRESSOR is deprecated, no operation here");
 
 	down_write(&client->semaphore);
 	if ((ibuf.components_to_wake & WAKELOCK_VIRTUAL_DEVICE) &&
@@ -1446,15 +1518,15 @@ static int gxp_acquire_wake_lock(struct gxp_client *client,
 
 		client->has_vd_wakelock = true;
 	}
-	requested_aggressor = (ibuf.flags & GXP_POWER_NON_AGGRESSOR) == 0;
+	requested_low_clkmux = (ibuf.flags & GXP_POWER_LOW_FREQ_CLKMUX) != 0;
 
 	gxp_pm_update_requested_power_states(
-		gxp, client->requested_power_state, client->requested_aggressor,
-		aur_state_array[ibuf.gxp_power_state], requested_aggressor,
+		gxp, client->requested_power_state, client->requested_low_clkmux,
+		aur_state_array[ibuf.gxp_power_state], requested_low_clkmux,
 		client->requested_memory_power_state,
 		aur_memory_state_array[ibuf.memory_power_state]);
 	client->requested_power_state = aur_state_array[ibuf.gxp_power_state];
-	client->requested_aggressor = requested_aggressor;
+	client->requested_low_clkmux = requested_low_clkmux;
 	client->requested_memory_power_state =
 		aur_memory_state_array[ibuf.memory_power_state];
 out:
@@ -1536,12 +1608,12 @@ static int gxp_release_wake_lock(struct gxp_client *client, __u32 __user *argp)
 		 */
 		gxp_pm_update_requested_power_states(
 			gxp, client->requested_power_state,
-			client->requested_aggressor, AUR_OFF, true,
+			client->requested_low_clkmux, AUR_OFF, false,
 			client->requested_memory_power_state,
 			AUR_MEM_UNDEFINED);
 		client->requested_power_state = AUR_OFF;
 		client->requested_memory_power_state = AUR_MEM_UNDEFINED;
-
+		client->requested_low_clkmux = false;
 		client->has_block_wakelock = false;
 	}
 
@@ -2167,6 +2239,8 @@ static int gxp_platform_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&gxp->client_list);
 	mutex_init(&gxp->client_list_lock);
 
+	gxp_debug_pointer = gxp;
+
 	return 0;
 err_vd_destroy:
 	gxp_vd_destroy(gxp);
@@ -2207,6 +2281,8 @@ static int gxp_platform_remove(struct platform_device *pdev)
 	misc_deregister(&gxp->misc_dev);
 
 	devm_kfree(dev, (void *)gxp);
+
+	gxp_debug_pointer = NULL;
 
 	return 0;
 }
