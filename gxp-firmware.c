@@ -16,9 +16,17 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 
+#include <gcip/gcip-alloc-helper.h>
+#include <gcip/gcip-common-image-header.h>
+#include <gcip/gcip-image-config.h>
+
 #include "gxp-bpm.h"
+#include "gxp-config.h"
+#include "gxp-core-telemetry.h"
 #include "gxp-debug-dump.h"
 #include "gxp-doorbell.h"
+#include "gxp-firmware-data.h"
+#include "gxp-firmware-loader.h"
 #include "gxp-firmware.h"
 #include "gxp-host-device-structs.h"
 #include "gxp-internal.h"
@@ -26,14 +34,13 @@
 #include "gxp-mailbox.h"
 #include "gxp-notification.h"
 #include "gxp-pm.h"
-#include "gxp-telemetry.h"
 #include "gxp-vd.h"
 
-/* Files need to be copied to /lib/firmware */
-#define DSP_FIRMWARE_DEFAULT_PREFIX	"gxp_fw_core"
+#if IS_ENABLED(CONFIG_GXP_TEST)
+#include "unittests/factory/fake-gxp-firmware.h"
+#endif
 
-#define FW_HEADER_SIZE		(0x1000)
-#define FW_IMAGE_TYPE_OFFSET	(0x400)
+#define FW_HEADER_SIZE		GCIP_FW_HEADER_SIZE
 
 static int gxp_dsp_fw_auth_disable;
 module_param_named(dsp_fw_auth_disable, gxp_dsp_fw_auth_disable, int, 0660);
@@ -75,8 +82,10 @@ request_dsp_firmware(struct gxp_dev *gxp, char *name_prefix,
 	return ret;
 
 err:
-	for (core -= 1; core >= 0; core--)
+	for (core -= 1; core >= 0; core--) {
 		release_firmware(out_firmwares[core]);
+		out_firmwares[core] = NULL;
+	}
 	kfree(name_buf);
 	return ret;
 }
@@ -96,16 +105,17 @@ static int elf_load_segments(struct gxp_dev *gxp, const u8 *elf_data,
 	    (ehdr->e_ident[EI_MAG1] != ELFMAG1) ||
 	    (ehdr->e_ident[EI_MAG2] != ELFMAG2) ||
 	    (ehdr->e_ident[EI_MAG3] != ELFMAG3)) {
-		dev_err(gxp->dev, "Cannot load FW! Invalid ELF format.\n");
-		return -EINVAL;
+		dev_info(gxp->dev, "Firmware is not an ELF, treated as raw binary.");
+		return 0;
 	}
 
 	/* go through the available ELF segments */
 	for (i = 0; i < ehdr->e_phnum; i++, phdr++) {
-		u64 da = phdr->p_paddr;
-		u32 memsz = phdr->p_memsz;
-		u32 filesz = phdr->p_filesz;
-		u32 offset = phdr->p_offset;
+		const u64 da = phdr->p_paddr;
+		const u32 memsz = phdr->p_memsz;
+		const u32 filesz = phdr->p_filesz;
+		const u32 offset = phdr->p_offset;
+		const u32 p_flags = phdr->p_flags;
 		void *ptr;
 
 		if (phdr->p_type != PT_LOAD)
@@ -117,30 +127,31 @@ static int elf_load_segments(struct gxp_dev *gxp, const u8 *elf_data,
 		if (!memsz)
 			continue;
 
-		if (!((da >= (u32)buffer->daddr) &&
-		   ((da + memsz) <= ((u32)buffer->daddr +
-				     (u32)buffer->size)))) {
+		if (!(da >= buffer->daddr &&
+		      da + memsz <= buffer->daddr + buffer->size)) {
 			/*
 			 * Some BSS data may be referenced from TCM, and can be
 			 * skipped while loading
 			 */
-			dev_err(gxp->dev, "Segment out of bounds: da 0x%llx mem 0x%x. Skipping...\n",
+			dev_err(gxp->dev,
+				"Segment out of bounds: da %#llx mem %#x. Skipping...",
 				da, memsz);
 			continue;
 		}
 
-		dev_notice(gxp->dev, "phdr: type %d da 0x%llx memsz 0x%x filesz 0x%x\n",
-			   phdr->p_type, da, memsz, filesz);
+		dev_info(gxp->dev,
+			 "phdr: da %#llx memsz %#x filesz %#x perm %d", da,
+			 memsz, filesz, p_flags);
 
 		if (filesz > memsz) {
-			dev_err(gxp->dev, "Bad phdr filesz 0x%x memsz 0x%x\n",
+			dev_err(gxp->dev, "Bad phdr filesz %#x memsz %#x",
 				filesz, memsz);
 			ret = -EINVAL;
 			break;
 		}
 
 		if (offset + filesz > size) {
-			dev_err(gxp->dev, "Truncated fw: need 0x%x avail 0x%zx\n",
+			dev_err(gxp->dev, "Truncated fw: need %#x avail %#zx",
 				offset + filesz, size);
 			ret = -EINVAL;
 			break;
@@ -149,8 +160,8 @@ static int elf_load_segments(struct gxp_dev *gxp, const u8 *elf_data,
 		/* grab the kernel address for this device address */
 		ptr = buffer->vaddr + (da - buffer->daddr);
 		if (!ptr) {
-			dev_err(gxp->dev, "Bad phdr: da 0x%llx mem 0x%x\n",
-				da, memsz);
+			dev_err(gxp->dev, "Bad phdr: da %#llx mem %#x", da,
+				memsz);
 			ret = -EINVAL;
 			break;
 		}
@@ -193,6 +204,9 @@ gxp_firmware_authenticate(struct gxp_dev *gxp,
 			"No GSA device available, skipping firmware authentication\n");
 		return 0;
 	}
+
+	if (!gxp_is_direct_mode(gxp))
+		return 0;
 
 	for (core = 0; core < GXP_NUM_CORES; core++) {
 		data = firmwares[core]->data;
@@ -258,83 +272,98 @@ error:
 	return ret;
 }
 
-/* Forward declaration for usage inside gxp_firmware_load(..). */
-static void gxp_firmware_unload(struct gxp_dev *gxp, uint core);
-
-static void gxp_program_reset_vector(struct gxp_dev *gxp, uint core, bool verbose)
+static void gxp_program_reset_vector(struct gxp_dev *gxp, uint core,
+				     uint phys_core, bool verbose)
 {
 	u32 reset_vec;
 
-	reset_vec = gxp_read_32_core(gxp, core,
-				     GXP_REG_ALT_RESET_VECTOR);
+	reset_vec = gxp_read_32(gxp, GXP_CORE_REG_ALT_RESET_VECTOR(phys_core));
 	if (verbose)
 		dev_notice(gxp->dev,
-			   "Current Aurora reset vector for core %u: 0x%x\n",
-			   core, reset_vec);
-	gxp_write_32_core(gxp, core, GXP_REG_ALT_RESET_VECTOR,
-			  gxp->fwbufs[core].daddr);
+			   "Current Aurora reset vector for core %u: %#x\n",
+			   phys_core, reset_vec);
+	gxp_write_32(gxp, GXP_CORE_REG_ALT_RESET_VECTOR(phys_core),
+		     gxp->fwbufs[core].daddr);
 	if (verbose)
 		dev_notice(gxp->dev,
-			   "New Aurora reset vector for core %u: 0x%llx\n",
-			   core, gxp->fwbufs[core].daddr);
+			   "New Aurora reset vector for core %u: %#llx\n",
+			   phys_core, gxp->fwbufs[core].daddr);
 }
 
-static int gxp_firmware_load(struct gxp_dev *gxp, uint core)
+static void *get_scratchpad_base(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd, uint core)
 {
-	u32 offset;
-	void __iomem *core_scratchpad_base;
-	int ret;
+	void *mem;
+	size_t rw_size;
 
-	if (!gxp->firmwares[core])
-		return -ENODEV;
+	if (vd && gxp_fw_data_use_per_vd_config(vd))
+		return vd->core_cfg.vaddr +
+		       (vd->core_cfg.size / GXP_NUM_CORES) * core;
 
-	/* Load firmware to System RAM */
-	ret = elf_load_segments(gxp,
-				gxp->firmwares[core]->data + FW_HEADER_SIZE,
-				gxp->firmwares[core]->size - FW_HEADER_SIZE,
-				&gxp->fwbufs[core]);
-	if (ret) {
-		dev_err(gxp->dev, "Unable to load elf file\n");
-		goto out_firmware_unload;
+	if (!vd || !vd->rwdata_sgt[core])
+		return gxp->fwbufs[core].vaddr + AURORA_SCRATCHPAD_OFF;
+
+	/* Return the last AURORA_SCRATCHPAD_LEN of rwdata_sgt. */
+	mem = gcip_noncontiguous_sgt_to_mem(vd->rwdata_sgt[core]);
+	rw_size = gxp->fwbufs[core].size - vd->fw_ro_size;
+	return mem + rw_size - AURORA_SCRATCHPAD_LEN;
+}
+
+/* TODO(b/265562894): remove scratchpad region support */
+static void flush_scratchpad_region(struct gxp_dev *gxp,
+				   struct gxp_virtual_device *vd, uint core)
+{
+	if (!vd || gxp_fw_data_use_per_vd_config(vd) || !vd->rwdata_sgt[core])
+		return;
+	dma_sync_sg_for_device(gxp->dev, vd->rwdata_sgt[core]->sgl,
+			       vd->rwdata_sgt[core]->orig_nents,
+			       DMA_BIDIRECTIONAL);
+}
+
+static void invalidate_scratchpad_region(struct gxp_dev *gxp,
+					struct gxp_virtual_device *vd,
+					uint core)
+{
+	if (!vd || gxp_fw_data_use_per_vd_config(vd) || !vd->rwdata_sgt[core])
+		return;
+	dma_sync_sg_for_cpu(gxp->dev, vd->rwdata_sgt[core]->sgl,
+			    vd->rwdata_sgt[core]->orig_nents,
+			    DMA_BIDIRECTIONAL);
+}
+
+static void reset_core_config_region(struct gxp_dev *gxp,
+				     struct gxp_virtual_device *vd, uint core)
+{
+	struct gxp_host_control_region *core_cfg;
+
+	core_cfg = get_scratchpad_base(gxp, vd, core);
+	if (gxp_fw_data_use_per_vd_config(vd)) {
+		core_cfg->core_alive_magic = 0;
+		core_cfg->top_access_ok = 0;
+		core_cfg->boot_status = GXP_BOOT_STATUS_NONE;
+		gxp_firmware_set_boot_mode(gxp, vd, core,
+					   GXP_BOOT_MODE_COLD_BOOT);
+	} else {
+		memset(core_cfg, 0, AURORA_SCRATCHPAD_LEN);
+		gxp_firmware_set_boot_mode(gxp, vd, core,
+					   GXP_BOOT_MODE_REQUEST_COLD_BOOT);
 	}
-
-	memset(gxp->fwbufs[core].vaddr + AURORA_SCRATCHPAD_OFF, 0,
-	       AURORA_SCRATCHPAD_LEN);
-
-	core_scratchpad_base = gxp->fwbufs[core].vaddr + AURORA_SCRATCHPAD_OFF;
-	offset = SCRATCHPAD_MSG_OFFSET(MSG_CORE_ALIVE);
-	writel(0, core_scratchpad_base + offset);
-	offset = SCRATCHPAD_MSG_OFFSET(MSG_TOP_ACCESS_OK);
-	writel(0, core_scratchpad_base + offset);
-
-	/* TODO(b/188970444): Cleanup logging of addresses */
-	dev_notice(gxp->dev,
-		   "ELF loaded at virtual: %pK and physical: 0x%llx\n",
-		   gxp->fwbufs[core].vaddr, gxp->fwbufs[core].paddr);
-
-	/* Configure bus performance monitors */
-	gxp_bpm_configure(gxp, core, INST_BPM_OFFSET, BPM_EVENT_READ_XFER);
-	gxp_bpm_configure(gxp, core, DATA_BPM_OFFSET, BPM_EVENT_WRITE_XFER);
-
-	return 0;
-
-out_firmware_unload:
-	gxp_firmware_unload(gxp, core);
-	return ret;
 }
 
-static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
+static int gxp_firmware_handshake(struct gxp_dev *gxp,
+				  struct gxp_virtual_device *vd, uint core,
+				  uint phys_core)
 {
-	u32 offset;
-	u32 expected_top_value;
-	void __iomem *core_scratchpad_base;
+	u32 __maybe_unused expected_top_value;
+	/* Prevent the read loop below from being optimized. */
+	volatile struct gxp_host_control_region *core_cfg;
 	int ctr;
 
 	/* Wait for core to come up */
-	dev_notice(gxp->dev, "Waiting for core %u to power up...\n", core);
+	dev_notice(gxp->dev, "Waiting for core %u to power up...\n", phys_core);
 	ctr = 1000;
 	while (ctr) {
-		if (gxp_lpm_is_powered(gxp, core))
+		if (gxp_lpm_is_powered(gxp, CORE_TO_PSM(phys_core)))
 			break;
 		udelay(1 * GXP_TIME_DELAY_FACTOR);
 		ctr--;
@@ -348,9 +377,9 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 
 	/* Wait for 500ms. Then check if Q7 core is alive */
 	dev_notice(gxp->dev, "Waiting for core %u to respond...\n",
-		   core);
+		   phys_core);
 
-	core_scratchpad_base = gxp->fwbufs[core].vaddr + AURORA_SCRATCHPAD_OFF;
+	core_cfg = get_scratchpad_base(gxp, vd, core);
 
 	/*
 	 * Currently, the hello_world FW writes a magic number
@@ -358,19 +387,29 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 	 * space as an alive message
 	 */
 	ctr = 5000;
-	offset = SCRATCHPAD_MSG_OFFSET(MSG_CORE_ALIVE);
+#if IS_ENABLED(CONFIG_GXP_TEST)
+	fake_gxp_firmware_flush_work_all();
+	/*
+	 * As the fake firmware works are flushed, we don't have to busy-wait the response of
+	 * the firmware. By setting @ctr to 1, just run the while loop below once for the code
+	 * coverage.
+	 */
+	ctr = 1;
+#endif
 	usleep_range(50 * GXP_TIME_DELAY_FACTOR, 60 * GXP_TIME_DELAY_FACTOR);
 	while (ctr--) {
-		if (readl(core_scratchpad_base + offset) == Q7_ALIVE_MAGIC)
+		invalidate_scratchpad_region(gxp, vd, core);
+		if (core_cfg->core_alive_magic == Q7_ALIVE_MAGIC)
 			break;
 		usleep_range(1 * GXP_TIME_DELAY_FACTOR,
 			     10 * GXP_TIME_DELAY_FACTOR);
 	}
-	if (readl(core_scratchpad_base + offset) != Q7_ALIVE_MAGIC) {
-		dev_err(gxp->dev, "Core %u did not respond!\n", core);
+	invalidate_scratchpad_region(gxp, vd, core);
+	if (core_cfg->core_alive_magic != Q7_ALIVE_MAGIC) {
+		dev_err(gxp->dev, "Core %u did not respond!\n", phys_core);
 		return -EIO;
 	}
-	dev_notice(gxp->dev, "Core %u is alive!\n", core);
+	dev_notice(gxp->dev, "Core %u is alive!\n", phys_core);
 
 #if !IS_ENABLED(CONFIG_GXP_GEM5)
 	/*
@@ -384,33 +423,89 @@ static int gxp_firmware_handshake(struct gxp_dev *gxp, uint core)
 	 * handshakes in Gem5.
 	 */
 	ctr = 1000;
-	offset = SCRATCHPAD_MSG_OFFSET(MSG_TOP_ACCESS_OK);
-	expected_top_value = BIT(CORE_WAKEUP_DOORBELL(core));
+	expected_top_value = BIT(CORE_WAKEUP_DOORBELL(phys_core));
 	while (ctr--) {
-		if (readl(core_scratchpad_base + offset) == expected_top_value)
+		invalidate_scratchpad_region(gxp, vd, core);
+		if (core_cfg->top_access_ok == expected_top_value)
 			break;
 		udelay(1 * GXP_TIME_DELAY_FACTOR);
 	}
-	if (readl(core_scratchpad_base + offset) != expected_top_value) {
-		dev_err(gxp->dev, "TOP access from core %u failed!\n", core);
+	if (core_cfg->top_access_ok != expected_top_value) {
+		dev_err(gxp->dev, "TOP access from core %u failed!\n", phys_core);
 		return -EIO;
 	}
-	dev_notice(gxp->dev, "TOP access from core %u successful!\n", core);
+	dev_notice(gxp->dev, "TOP access from core %u successful!\n", phys_core);
 #endif
 
 	/* Stop bus performance monitors */
-	gxp_bpm_stop(gxp, core);
+	gxp_bpm_stop(gxp, phys_core);
 	dev_notice(gxp->dev, "Core%u Instruction read transactions: 0x%x\n",
-		   core, gxp_bpm_read_counter(gxp, core, INST_BPM_OFFSET));
-	dev_notice(gxp->dev, "Core%u Data write transactions: 0x%x\n", core,
-		   gxp_bpm_read_counter(gxp, core, DATA_BPM_OFFSET));
+		   core, gxp_bpm_read_counter(gxp, phys_core, INST_BPM_OFFSET));
+	dev_notice(gxp->dev, "Core%u Data write transactions: 0x%x\n",
+		   phys_core,
+		   gxp_bpm_read_counter(gxp, phys_core, DATA_BPM_OFFSET));
 
 	return 0;
 }
 
-static void gxp_firmware_unload(struct gxp_dev *gxp, uint core)
+static int
+gxp_firmware_load_into_memories(struct gxp_dev *gxp,
+				const struct firmware *firmwares[GXP_NUM_CORES])
 {
-	/* NO-OP for now. */
+	int core;
+	int ret;
+
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		/* Load firmware to System RAM */
+		if (FW_HEADER_SIZE > firmwares[core]->size) {
+			dev_err(gxp->dev,
+				"Invalid Core %u firmware Image size (%d > %zu)\n",
+				core, FW_HEADER_SIZE, firmwares[core]->size);
+			ret = -EINVAL;
+			goto error;
+		}
+
+		if ((firmwares[core]->size - FW_HEADER_SIZE) >
+		    gxp->fwbufs[core].size) {
+			dev_err(gxp->dev,
+				"Core %u firmware image does not fit (%zu > %llu)\n",
+				core, firmwares[core]->size - FW_HEADER_SIZE,
+				gxp->fwbufs[core].size);
+			ret = -EINVAL;
+			goto error;
+		}
+		memcpy_toio(gxp->fwbufs[core].vaddr,
+			    firmwares[core]->data + FW_HEADER_SIZE,
+			    firmwares[core]->size - FW_HEADER_SIZE);
+	}
+	return 0;
+error:
+	/* Zero out firmware buffers if we got invalid size on any core. */
+	for (core -= 1; core >= 0; core--)
+		memset_io(gxp->fwbufs[core].vaddr, 0, gxp->fwbufs[core].size);
+	return ret;
+}
+
+int gxp_firmware_rearrange_elf(struct gxp_dev *gxp,
+			       const struct firmware *firmwares[GXP_NUM_CORES])
+{
+	int ret = 0;
+	uint core;
+
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		/* Re-arrange ELF firmware in System RAM */
+		ret = elf_load_segments(gxp,
+					firmwares[core]->data + FW_HEADER_SIZE,
+					firmwares[core]->size - FW_HEADER_SIZE,
+					&gxp->fwbufs[core]);
+		if (ret) {
+			dev_err(gxp->dev,
+				"Failed to parse ELF firmware on core %u\n",
+				core);
+			return ret;
+		}
+	}
+	return ret;
 }
 
 /* Helper function to parse name written to sysfs "load_dsp_firmware" node */
@@ -438,15 +533,10 @@ static ssize_t load_dsp_firmware_show(struct device *dev,
 {
 	struct gxp_dev *gxp = dev_get_drvdata(dev);
 	ssize_t ret;
+	char *firmware_name = gxp_firmware_loader_get_core_fw_name(gxp);
 
-	mutex_lock(&gxp->dsp_firmware_lock);
-
-	ret = scnprintf(buf, PAGE_SIZE, "%s\n",
-			gxp->firmware_name ? gxp->firmware_name :
-					     DSP_FIRMWARE_DEFAULT_PREFIX);
-
-	mutex_unlock(&gxp->dsp_firmware_lock);
-
+	ret = scnprintf(buf, PAGE_SIZE, "%s\n", firmware_name);
+	kfree(firmware_name);
 	return ret;
 }
 
@@ -455,10 +545,9 @@ static ssize_t load_dsp_firmware_store(struct device *dev,
 				       const char *buf, size_t count)
 {
 	struct gxp_dev *gxp = dev_get_drvdata(dev);
-	const struct firmware *firmwares[GXP_NUM_CORES];
+	struct gxp_firmware_manager *mgr = gxp->firmware_mgr;
 	char *name_buf = NULL;
 	int ret;
-	int core;
 
 	/*
 	 * Lock the VD semaphore to ensure no core is executing the firmware
@@ -466,10 +555,10 @@ static ssize_t load_dsp_firmware_store(struct device *dev,
 	 */
 	down_read(&gxp->vd_semaphore);
 
-	if (gxp->firmware_running) {
+	if (mgr->firmware_running) {
 		dev_warn(dev, "Cannot update firmware when any core is running\n");
 		ret = -EBUSY;
-		goto out;
+		goto err_out;
 	}
 
 	name_buf = fw_name_from_attr_buf(buf);
@@ -477,45 +566,32 @@ static ssize_t load_dsp_firmware_store(struct device *dev,
 		dev_err(gxp->dev, "Invalid firmware prefix requested: %s\n",
 			buf);
 		ret = PTR_ERR(name_buf);
-		goto out;
+		goto err_out;
 	}
-
-	mutex_lock(&gxp->dsp_firmware_lock);
 
 	dev_notice(gxp->dev, "Requesting firmware be reloaded: %s\n", name_buf);
 
-	ret = request_dsp_firmware(gxp, name_buf, firmwares);
+	/*
+	 * It's possible a race condition bug here that someone opens a gxp
+	 * device and loads the firmware between below unload/load functions in
+	 * another thread, but this interface is only for developer debugging.
+	 * We don't insist on preventing the race condition bug.
+	 */
+	gxp_firmware_loader_unload(gxp);
+	gxp_firmware_loader_set_core_fw_name(gxp, name_buf);
+	ret = gxp_firmware_loader_load_if_needed(gxp);
 	if (ret) {
-		dev_err(gxp->dev,
-			"Failed to request firmwares with names \"%sX\" (ret=%d)\n",
-			name_buf, ret);
-		goto err_request_firmware;
+		dev_err(gxp->dev, "Failed to load core firmware: %s\n", name_buf);
+		goto err_firmware_load;
 	}
 
-	ret = gxp_firmware_authenticate(gxp, firmwares);
-	if (ret)
-		goto err_authenticate_firmware;
-
-	for (core = 0; core < GXP_NUM_CORES; core++) {
-		if (gxp->firmwares[core])
-			release_firmware(gxp->firmwares[core]);
-		gxp->firmwares[core] = firmwares[core];
-	}
-
-	kfree(gxp->firmware_name);
-	gxp->firmware_name = name_buf;
-
-	mutex_unlock(&gxp->dsp_firmware_lock);
-out:
+	kfree(name_buf);
 	up_read(&gxp->vd_semaphore);
 	return count;
 
-err_authenticate_firmware:
-	for (core = 0; core < GXP_NUM_CORES; core++)
-		release_firmware(firmwares[core]);
-err_request_firmware:
+err_firmware_load:
 	kfree(name_buf);
-	mutex_unlock(&gxp->dsp_firmware_lock);
+err_out:
 	up_read(&gxp->vd_semaphore);
 	return ret;
 }
@@ -537,6 +613,12 @@ int gxp_fw_init(struct gxp_dev *gxp)
 	uint core;
 	struct resource r;
 	int ret;
+	struct gxp_firmware_manager *mgr;
+
+	mgr = devm_kzalloc(gxp->dev, sizeof(*mgr), GFP_KERNEL);
+	if (!mgr)
+		return -ENOMEM;
+	gxp->firmware_mgr = mgr;
 
 	/* Power on BLK_AUR to read the revision and processor ID registers */
 	gxp_pm_blk_on(gxp);
@@ -545,7 +627,7 @@ int gxp_fw_init(struct gxp_dev *gxp)
 	dev_notice(gxp->dev, "Aurora version: 0x%x\n", ver);
 
 	for (core = 0; core < GXP_NUM_CORES; core++) {
-		proc_id = gxp_read_32_core(gxp, core, GXP_REG_PROCESSOR_ID);
+		proc_id = gxp_read_32(gxp, GXP_CORE_REG_PROCESSOR_ID(core));
 		dev_notice(gxp->dev, "Aurora core %u processor ID: 0x%x\n",
 			   core, proc_id);
 	}
@@ -609,7 +691,7 @@ int gxp_fw_init(struct gxp_dev *gxp)
 	if (ret)
 		goto out_fw_destroy;
 
-	gxp->firmware_running = 0;
+	mgr->firmware_running = 0;
 	return 0;
 
 out_fw_destroy:
@@ -620,6 +702,10 @@ out_fw_destroy:
 void gxp_fw_destroy(struct gxp_dev *gxp)
 {
 	uint core;
+	struct gxp_firmware_manager *mgr = gxp->firmware_mgr;
+
+	if (IS_GXP_TEST && !mgr)
+		return;
 
 	device_remove_group(gxp->dev, &gxp_firmware_attr_group);
 
@@ -628,74 +714,89 @@ void gxp_fw_destroy(struct gxp_dev *gxp)
 			memunmap(gxp->fwbufs[core].vaddr);
 			gxp->fwbufs[core].vaddr = NULL;
 		}
-
-		if (gxp->firmwares[core]) {
-			release_firmware(gxp->firmwares[core]);
-			gxp->firmwares[core] = NULL;
-		}
 	}
-
-	kfree(gxp->firmware_name);
 }
 
-int gxp_firmware_request_if_needed(struct gxp_dev *gxp)
+int gxp_firmware_load_core_firmware(
+	struct gxp_dev *gxp, char *name_prefix,
+	const struct firmware *core_firmware[GXP_NUM_CORES])
 {
-	int ret = 0;
 	uint core;
+	int ret;
 
-	mutex_lock(&gxp->dsp_firmware_lock);
-
-	if (gxp->is_firmware_requested)
-		goto out;
-
-	ret = request_dsp_firmware(gxp, DSP_FIRMWARE_DEFAULT_PREFIX,
-				   gxp->firmwares);
+	if (name_prefix == NULL)
+		name_prefix = DSP_FIRMWARE_DEFAULT_PREFIX;
+	ret = request_dsp_firmware(gxp, name_prefix, core_firmware);
 	if (ret)
-		goto out;
-
-	ret = gxp_firmware_authenticate(gxp, gxp->firmwares);
+		return ret;
+	ret = gxp_firmware_load_into_memories(gxp, core_firmware);
 	if (ret)
-		goto err_authenticate_firmware;
+		goto error;
+	ret = gxp_firmware_authenticate(gxp, core_firmware);
+	if (ret)
+		goto error;
 
-	gxp->is_firmware_requested = true;
-
-out:
-	mutex_unlock(&gxp->dsp_firmware_lock);
-	return ret;
-
-err_authenticate_firmware:
+	return 0;
+error:
 	for (core = 0; core < GXP_NUM_CORES; core++) {
-		release_firmware(gxp->firmwares[core]);
-		gxp->firmwares[core] = NULL;
+		release_firmware(core_firmware[core]);
+		core_firmware[core] = NULL;
 	}
-	mutex_unlock(&gxp->dsp_firmware_lock);
 	return ret;
 }
 
-static int gxp_firmware_setup(struct gxp_dev *gxp, uint core)
+/* TODO(b/253464747): Refactor these interrupts handlers and gxp-doorbell.c. */
+static void enable_core_interrupts(struct gxp_dev *gxp, uint core)
+{
+	/*
+	 * GXP_CORE_REG_COMMON_INT_MASK_0 is handled in doorbell module, so we
+	 * don't need to enable it here.
+	 */
+	gxp_write_32(gxp, GXP_CORE_REG_COMMON_INT_MASK_1(core), 0xffffffff);
+	gxp_write_32(gxp, GXP_CORE_REG_DEDICATED_INT_MASK(core), 0xffffffff);
+}
+
+void gxp_firmware_disable_ext_interrupts(struct gxp_dev *gxp, uint core)
+{
+	gxp_write_32(gxp, GXP_CORE_REG_COMMON_INT_MASK_0(core), 0);
+	gxp_write_32(gxp, GXP_CORE_REG_COMMON_INT_MASK_1(core), 0);
+	gxp_write_32(gxp, GXP_CORE_REG_DEDICATED_INT_MASK(core), 0);
+}
+
+static inline uint select_core(struct gxp_virtual_device *vd, uint virt_core,
+			       uint phys_core)
+{
+	return gxp_fw_data_use_per_vd_config(vd) ? virt_core : phys_core;
+}
+
+static int gxp_firmware_setup(struct gxp_dev *gxp,
+			      struct gxp_virtual_device *vd, uint core,
+			      uint phys_core)
 {
 	int ret = 0;
+	struct gxp_firmware_manager *mgr = gxp->firmware_mgr;
 
-	if (gxp->firmware_running & BIT(core)) {
+	if (gxp_core_boot(gxp) && mgr->firmware_running & BIT(phys_core)) {
 		dev_err(gxp->dev, "Firmware is already running on core %u\n",
-			core);
+			phys_core);
 		return -EBUSY;
 	}
 
-	ret = gxp_firmware_load(gxp, core);
-	if (ret) {
-		dev_err(gxp->dev, "Failed to load firmware on core %u\n", core);
-		return ret;
-	}
+	/* Configure bus performance monitors */
+	gxp_bpm_configure(gxp, phys_core, INST_BPM_OFFSET, BPM_EVENT_READ_XFER);
+	gxp_bpm_configure(gxp, phys_core, DATA_BPM_OFFSET, BPM_EVENT_WRITE_XFER);
 
 	/* Mark this as a cold boot */
-	gxp_firmware_set_boot_mode(gxp, core, GXP_BOOT_MODE_REQUEST_COLD_BOOT);
-
-	ret = gxp_firmware_setup_hw_after_block_off(gxp, core,
-						    /*verbose=*/true);
-	if (ret) {
-		dev_err(gxp->dev, "Failed to power up core %u\n", core);
-		gxp_firmware_unload(gxp, core);
+	if (gxp_core_boot(gxp)) {
+		reset_core_config_region(gxp, vd, core);
+		ret = gxp_firmware_setup_hw_after_block_off(gxp, core,
+							    phys_core,
+							    /*verbose=*/true);
+		if (ret) {
+			dev_err(gxp->dev, "Failed to power up core %u\n", core);
+			return ret;
+		}
+		enable_core_interrupts(gxp, phys_core);
 	}
 
 	return ret;
@@ -719,104 +820,135 @@ static void gxp_firmware_wakeup_cores(struct gxp_dev *gxp, uint core_list)
 
 static int gxp_firmware_finish_startup(struct gxp_dev *gxp,
 				       struct gxp_virtual_device *vd,
-				       uint virt_core, uint core)
+				       uint virt_core, uint phys_core)
 {
-	int ret;
 	struct work_struct *work;
+	struct gxp_firmware_manager *mgr = gxp->firmware_mgr;
+	int ret = 0;
+	uint core = select_core(vd, virt_core, phys_core);
 
-	ret = gxp_firmware_handshake(gxp, core);
-	if (ret) {
-		dev_err(gxp->dev, "Firmware handshake failed on core %u\n",
-			core);
-		gxp_pm_core_off(gxp, core);
-		goto out_firmware_unload;
+	if (gxp_core_boot(gxp)) {
+		ret = gxp_firmware_handshake(gxp, vd, core, phys_core);
+		if (ret) {
+			dev_err(gxp->dev,
+				"Firmware handshake failed on core %u\n",
+				phys_core);
+			goto err_firmware_off;
+		}
+
+		/* Initialize mailbox */
+		if (gxp->mailbox_mgr->allocate_mailbox) {
+			gxp->mailbox_mgr->mailboxes[phys_core] =
+				gxp->mailbox_mgr->allocate_mailbox(
+					gxp->mailbox_mgr, vd, virt_core, phys_core);
+			if (IS_ERR(gxp->mailbox_mgr->mailboxes[phys_core])) {
+				dev_err(gxp->dev,
+					"Unable to allocate mailbox (core=%u, ret=%ld)\n",
+					phys_core,
+					PTR_ERR(gxp->mailbox_mgr
+							->mailboxes[phys_core]));
+				ret = PTR_ERR(
+					gxp->mailbox_mgr->mailboxes[phys_core]);
+				gxp->mailbox_mgr->mailboxes[phys_core] = NULL;
+				goto err_firmware_off;
+			}
+		}
+		mgr->firmware_running |= BIT(phys_core);
 	}
 
-	/* Initialize mailbox */
-	gxp->mailbox_mgr->mailboxes[core] =
-		gxp_mailbox_alloc(gxp->mailbox_mgr, vd, virt_core, core);
-	if (IS_ERR(gxp->mailbox_mgr->mailboxes[core])) {
-		dev_err(gxp->dev,
-			"Unable to allocate mailbox (core=%u, ret=%ld)\n", core,
-			PTR_ERR(gxp->mailbox_mgr->mailboxes[core]));
-		ret = PTR_ERR(gxp->mailbox_mgr->mailboxes[core]);
-		gxp->mailbox_mgr->mailboxes[core] = NULL;
-		goto out_firmware_unload;
-	}
-
-	work = gxp_debug_dump_get_notification_handler(gxp, core);
+	work = gxp_debug_dump_get_notification_handler(gxp, phys_core);
 	if (work)
 		gxp_notification_register_handler(
-			gxp, core, HOST_NOTIF_DEBUG_DUMP_READY, work);
+			gxp, phys_core, HOST_NOTIF_DEBUG_DUMP_READY, work);
 
-	work = gxp_telemetry_get_notification_handler(gxp, core);
+	work = gxp_core_telemetry_get_notification_handler(gxp, phys_core);
 	if (work)
 		gxp_notification_register_handler(
-			gxp, core, HOST_NOTIF_TELEMETRY_STATUS, work);
-
-	gxp->firmware_running |= BIT(core);
+			gxp, phys_core, HOST_NOTIF_CORE_TELEMETRY_STATUS, work);
 
 	return ret;
 
-out_firmware_unload:
-	gxp_firmware_unload(gxp, core);
+err_firmware_off:
+	if (gxp_core_boot(gxp))
+		gxp_pm_core_off(gxp, phys_core);
 	return ret;
 }
 
 static void gxp_firmware_stop_core(struct gxp_dev *gxp,
 				   struct gxp_virtual_device *vd,
-				   uint virt_core, uint core)
+				   uint virt_core, uint phys_core)
 {
-	if (!(gxp->firmware_running & BIT(core)))
-		dev_err(gxp->dev, "Firmware is not running on core %u\n", core);
+	struct gxp_firmware_manager *mgr = gxp->firmware_mgr;
 
-	gxp->firmware_running &= ~BIT(core);
+	if (gxp_core_boot(gxp) && !(mgr->firmware_running & BIT(phys_core)))
+		dev_err(gxp->dev, "Firmware is not running on core %u\n",
+			phys_core);
 
-	gxp_notification_unregister_handler(gxp, core,
+	mgr->firmware_running &= ~BIT(phys_core);
+
+	gxp_notification_unregister_handler(gxp, phys_core,
 					    HOST_NOTIF_DEBUG_DUMP_READY);
-	gxp_notification_unregister_handler(gxp, core,
-					    HOST_NOTIF_TELEMETRY_STATUS);
+	gxp_notification_unregister_handler(gxp, phys_core,
+					    HOST_NOTIF_CORE_TELEMETRY_STATUS);
 
-	gxp_mailbox_release(gxp->mailbox_mgr, vd, virt_core,
-			    gxp->mailbox_mgr->mailboxes[core]);
-	dev_notice(gxp->dev, "Mailbox %u released\n", core);
+	if (gxp_core_boot(gxp)) {
+		if (gxp->mailbox_mgr->release_mailbox) {
+			gxp->mailbox_mgr->release_mailbox(
+				gxp->mailbox_mgr, vd, virt_core,
+				gxp->mailbox_mgr->mailboxes[phys_core]);
+			dev_notice(gxp->dev, "Mailbox %u released\n",
+				   phys_core);
+		}
 
-	if (vd->state == GXP_VD_RUNNING)
-		gxp_pm_core_off(gxp, core);
-	gxp_firmware_unload(gxp, core);
+		if (vd->state == GXP_VD_RUNNING) {
+			/*
+			 * Disable interrupts to prevent cores from being woken up
+			 * unexpectedly.
+			 */
+			gxp_firmware_disable_ext_interrupts(gxp, phys_core);
+			gxp_pm_core_off(gxp, phys_core);
+		}
+	}
 }
 
 int gxp_firmware_run(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 		     uint core_list)
 {
 	int ret;
-	uint core, virt_core;
+	uint phys_core, virt_core;
 	uint failed_cores = 0;
 	int failed_ret;
 
-	for (core = 0; core < GXP_NUM_CORES; core++) {
-		if (core_list & BIT(core)) {
-			ret = gxp_firmware_setup(gxp, core);
-			if (ret) {
-				failed_cores |= BIT(core);
-				failed_ret = ret;
-				dev_err(gxp->dev, "Failed to run firmware on core %u\n",
-					core);
-			}
+	virt_core = 0;
+	for (phys_core = 0; phys_core < GXP_NUM_CORES; phys_core++) {
+		uint core = select_core(vd, virt_core, phys_core);
+
+		if (!(core_list & BIT(phys_core)))
+			continue;
+
+		ret = gxp_firmware_setup(gxp, vd, core, phys_core);
+		if (ret) {
+			failed_cores |= BIT(phys_core);
+			failed_ret = ret;
+			dev_err(gxp->dev, "Failed to run firmware on core %u\n",
+				phys_core);
 		}
+		virt_core++;
 	}
 	if (failed_cores != 0) {
 		/*
 		 * Shut down the cores which call `gxp_firmware_setup`
 		 * successfully
 		 */
-		for (core = 0; core < GXP_NUM_CORES; core++) {
-			if (core_list & BIT(core)) {
-				if (!(failed_cores & BIT(core))) {
-					gxp_pm_core_off(gxp, core);
-					gxp_firmware_unload(gxp, core);
-				}
+		virt_core = 0;
+		for (phys_core = 0; phys_core < GXP_NUM_CORES; phys_core++) {
+			if (!(core_list & BIT(phys_core)))
+				continue;
+			if (!(failed_cores & BIT(phys_core))) {
+				if (gxp_core_boot(gxp))
+					gxp_pm_core_off(gxp, phys_core);
 			}
+			virt_core++;
 		}
 		return failed_ret;
 	}
@@ -826,56 +958,57 @@ int gxp_firmware_run(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 	 * gxp_doorbell_enable_for_core here to set GXP_REG_COMMON_INT_MASK_0
 	 * first to enable the firmware handshakes.
 	 */
-	for (core = 0; core < GXP_NUM_CORES; core++) {
-		if (!(core_list & BIT(core)))
+	for (phys_core = 0; phys_core < GXP_NUM_CORES; phys_core++) {
+		if (!(core_list & BIT(phys_core)))
 			continue;
-		gxp_doorbell_enable_for_core(gxp, CORE_WAKEUP_DOORBELL(core),
-					     core);
+		gxp_doorbell_enable_for_core(
+			gxp, CORE_WAKEUP_DOORBELL(phys_core), phys_core);
 	}
 #endif
 	/* Switch clock mux to the normal state to guarantee LPM works */
-	gxp_pm_force_clkmux_normal(gxp);
-	gxp_firmware_wakeup_cores(gxp, core_list);
+	if (gxp_core_boot(gxp)) {
+		gxp_pm_force_clkmux_normal(gxp);
+		gxp_firmware_wakeup_cores(gxp, core_list);
+	}
+
 	virt_core = 0;
-	for (core = 0; core < GXP_NUM_CORES; core++) {
-		if (core_list & BIT(core)) {
-			ret = gxp_firmware_finish_startup(gxp, vd, virt_core,
-							  core);
-			if (ret) {
-				failed_cores |= BIT(core);
-				dev_err(gxp->dev,
-					"Failed to run firmware on core %u\n",
-					core);
-			}
-			virt_core++;
+	for (phys_core = 0; phys_core < GXP_NUM_CORES; phys_core++) {
+		if (!(core_list & BIT(phys_core)))
+			continue;
+		ret = gxp_firmware_finish_startup(gxp, vd, virt_core,
+						  phys_core);
+		if (ret) {
+			failed_cores |= BIT(phys_core);
+			dev_err(gxp->dev, "Failed to run firmware on core %u\n",
+				phys_core);
 		}
+		virt_core++;
 	}
 
 	if (failed_cores != 0) {
 		virt_core = 0;
-		for (core = 0; core < GXP_NUM_CORES; core++) {
-			if (core_list & BIT(core)) {
-				if (!(failed_cores & BIT(core))) {
-					gxp_firmware_stop_core(gxp, vd,
-							       virt_core, core);
-				}
-				virt_core++;
-			}
+		for (phys_core = 0; phys_core < GXP_NUM_CORES; phys_core++) {
+			if (!(core_list & BIT(phys_core)))
+				continue;
+			if (!(failed_cores & BIT(phys_core)))
+				gxp_firmware_stop_core(gxp, vd, virt_core,
+						       phys_core);
+			virt_core++;
 		}
 	}
 	/* Check if we need to set clock mux to low state as requested */
-	gxp_pm_resume_clkmux(gxp);
+	if (gxp_core_boot(gxp))
+		gxp_pm_resume_clkmux(gxp);
 
 	return ret;
 }
 
 int gxp_firmware_setup_hw_after_block_off(struct gxp_dev *gxp, uint core,
-					  bool verbose)
+					  uint phys_core, bool verbose)
 {
-	gxp_program_reset_vector(gxp, core, verbose);
-	return gxp_pm_core_on(gxp, core, verbose);
+	gxp_program_reset_vector(gxp, core, phys_core, verbose);
+	return gxp_pm_core_on(gxp, phys_core, verbose);
 }
-
 
 void gxp_firmware_stop(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 		       uint core_list)
@@ -890,30 +1023,55 @@ void gxp_firmware_stop(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
 	}
 }
 
-void gxp_firmware_set_boot_mode(struct gxp_dev *gxp, uint core, u32 mode)
+void gxp_firmware_set_boot_mode(struct gxp_dev *gxp,
+				struct gxp_virtual_device *vd, uint core,
+				u32 mode)
 {
-	void __iomem *boot_mode_addr;
+	struct gxp_host_control_region *core_cfg;
 
 	/* Callers shouldn't call the function under this condition. */
 	if (!gxp->fwbufs[core].vaddr)
 		return;
 
-	boot_mode_addr = gxp->fwbufs[core].vaddr + AURORA_SCRATCHPAD_OFF +
-			 SCRATCHPAD_MSG_OFFSET(MSG_BOOT_MODE);
-
-	writel(mode, boot_mode_addr);
+	core_cfg = get_scratchpad_base(gxp, vd, core);
+	core_cfg->boot_mode = mode;
+	flush_scratchpad_region(gxp, vd, core);
 }
 
-u32 gxp_firmware_get_boot_mode(struct gxp_dev *gxp, uint core)
+u32 gxp_firmware_get_boot_mode(struct gxp_dev *gxp,
+			       struct gxp_virtual_device *vd, uint core)
 {
-	void __iomem *boot_mode_addr;
+	struct gxp_host_control_region *core_cfg;
 
 	/* Callers shouldn't call the function under this condition. */
 	if (!gxp->fwbufs[core].vaddr)
 		return 0;
 
-	boot_mode_addr = gxp->fwbufs[core].vaddr + AURORA_SCRATCHPAD_OFF +
-			 SCRATCHPAD_MSG_OFFSET(MSG_BOOT_MODE);
+	core_cfg = get_scratchpad_base(gxp, vd, core);
+	invalidate_scratchpad_region(gxp, vd, core);
+	return core_cfg->boot_mode;
+}
 
-	return readl(boot_mode_addr);
+void gxp_firmware_set_boot_status(struct gxp_dev *gxp,
+				  struct gxp_virtual_device *vd, uint core,
+				  u32 status)
+{
+	struct gxp_host_control_region *core_cfg;
+
+	core_cfg = get_scratchpad_base(gxp, vd, core);
+	core_cfg->boot_status = status;
+}
+
+u32 gxp_firmware_get_boot_status(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd, uint core)
+{
+	struct gxp_host_control_region *core_cfg;
+
+	core_cfg = get_scratchpad_base(gxp, vd, core);
+	return core_cfg->boot_status;
+}
+
+bool gxp_core_boot(struct gxp_dev *gxp)
+{
+	return gxp_is_direct_mode(gxp);
 }

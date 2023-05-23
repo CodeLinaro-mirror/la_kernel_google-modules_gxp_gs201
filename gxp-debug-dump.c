@@ -2,7 +2,7 @@
 /*
  * GXP debug dump handler
  *
- * Copyright (C) 2020 Google LLC
+ * Copyright (C) 2020-2022 Google LLC
  */
 
 #include <linux/bitops.h>
@@ -14,34 +14,43 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
-#if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
-#include <linux/platform_data/sscoredump.h>
-#endif
+#include <gcip/gcip-pm.h>
+#include <gcip/gcip-alloc-helper.h>
 
+#include "gxp-client.h"
 #include "gxp-debug-dump.h"
 #include "gxp-dma.h"
 #include "gxp-doorbell.h"
 #include "gxp-firmware.h"
+#include "gxp-firmware-data.h"
+#include "gxp-firmware-loader.h"
 #include "gxp-host-device-structs.h"
 #include "gxp-internal.h"
 #include "gxp-lpm.h"
 #include "gxp-mapping.h"
 #include "gxp-pm.h"
 #include "gxp-vd.h"
-#include "gxp-wakelock.h"
+
+#if HAS_COREDUMP
+#include <linux/platform_data/sscoredump.h>
+#endif
 
 #define SSCD_MSG_LENGTH 64
 
-#define SYNC_BARRIER_BLOCK	0x00100000
-#define SYNC_BARRIER_BASE(_x_)	((_x_) << 12)
+#define SYNC_BARRIER_BLOCK 0x00100000
+#define SYNC_BARRIER_BASE(_x_) ((_x_) << 12)
 
 #define DEBUG_DUMP_MEMORY_SIZE 0x400000 /* size in bytes */
 
+/*
+ * CORE_FIRMWARE_RW_STRIDE & CORE_FIRMWARE_RW_ADDR must match with their
+ * values defind in core firmware image config.
+ */
+#define CORE_FIRMWARE_RW_STRIDE 0x200000 /* 2 MB */
+#define CORE_FIRMWARE_RW_ADDR(x) (0xFA400000 + CORE_FIRMWARE_RW_STRIDE * x)
+
 /* Enum indicating the debug dump request reason. */
-enum gxp_debug_dump_init_type {
-	DEBUG_DUMP_FW_INIT,
-	DEBUG_DUMP_KERNEL_INIT
-};
+enum gxp_debug_dump_init_type { DEBUG_DUMP_FW_INIT, DEBUG_DUMP_KERNEL_INIT };
 
 enum gxp_common_segments_idx {
 	GXP_COMMON_REGISTERS_IDX,
@@ -49,7 +58,11 @@ enum gxp_common_segments_idx {
 };
 
 /* Whether or not the debug dump subsystem should be enabled. */
+#if IS_ENABLED(CONFIG_GXP_TEST)
+static int gxp_debug_dump_enable = 1;
+#else
 static int gxp_debug_dump_enable;
+#endif
 module_param_named(debug_dump_enable, gxp_debug_dump_enable, int, 0660);
 
 static void gxp_debug_dump_cache_invalidate(struct gxp_dev *gxp)
@@ -81,9 +94,9 @@ static u32 gxp_read_sync_barrier_shadow(struct gxp_dev *gxp, uint index)
 	return gxp_read_32(gxp, barrier_reg_offset);
 }
 
-static void
-gxp_get_common_registers(struct gxp_dev *gxp, struct gxp_seg_header *seg_header,
-			 struct gxp_common_registers *common_regs)
+static void gxp_get_common_registers(struct gxp_dev *gxp,
+				     struct gxp_seg_header *seg_header,
+				     struct gxp_common_registers *common_regs)
 {
 	int i;
 	u32 addr;
@@ -145,7 +158,13 @@ static void gxp_get_lpm_psm_registers(struct gxp_dev *gxp,
 {
 	struct gxp_lpm_state_table_registers *state_table_regs;
 	int i, j;
-	uint offset;
+	uint offset, lpm_psm_offset;
+
+#ifdef GXP_SEPARATE_LPM_OFFSET
+	lpm_psm_offset = 0;
+#else
+	lpm_psm_offset = GXP_LPM_PSM_0_BASE + (GXP_LPM_PSM_SIZE * psm);
+#endif
 
 	/* Get State Table registers */
 	for (i = 0; i < PSM_STATE_TABLE_COUNT; i++) {
@@ -153,57 +172,56 @@ static void gxp_get_lpm_psm_registers(struct gxp_dev *gxp,
 
 		/* Get Trans registers */
 		for (j = 0; j < PSM_TRANS_COUNT; j++) {
-			offset = PSM_STATE_TABLE_BASE(i) + PSM_TRANS_BASE(j);
-			state_table_regs->trans[j].next_state =
-				lpm_read_32_psm(gxp, psm, offset +
-						PSM_NEXT_STATE_OFFSET);
+			offset = PSM_STATE_TABLE_BASE(i) + PSM_TRANS_BASE(j) +
+				 lpm_psm_offset;
+			state_table_regs->trans[j].next_state = lpm_read_32(
+				gxp, offset + PSM_NEXT_STATE_OFFSET);
 			state_table_regs->trans[j].seq_addr =
-				lpm_read_32_psm(gxp, psm, offset +
-						PSM_SEQ_ADDR_OFFSET);
+				lpm_read_32(gxp, offset + PSM_SEQ_ADDR_OFFSET);
 			state_table_regs->trans[j].timer_val =
-				lpm_read_32_psm(gxp, psm, offset +
-						PSM_TIMER_VAL_OFFSET);
+				lpm_read_32(gxp, offset + PSM_TIMER_VAL_OFFSET);
 			state_table_regs->trans[j].timer_en =
-				lpm_read_32_psm(gxp, psm, offset +
-						PSM_TIMER_EN_OFFSET);
-			state_table_regs->trans[j].trigger_num =
-				lpm_read_32_psm(gxp, psm, offset +
-						PSM_TRIGGER_NUM_OFFSET);
-			state_table_regs->trans[j].trigger_en =
-				lpm_read_32_psm(gxp, psm, offset +
-						PSM_TRIGGER_EN_OFFSET);
+				lpm_read_32(gxp, offset + PSM_TIMER_EN_OFFSET);
+			state_table_regs->trans[j].trigger_num = lpm_read_32(
+				gxp, offset + PSM_TRIGGER_NUM_OFFSET);
+			state_table_regs->trans[j].trigger_en = lpm_read_32(
+				gxp, offset + PSM_TRIGGER_EN_OFFSET);
 		}
 
-		state_table_regs->enable_state =
-			lpm_read_32_psm(gxp, psm, PSM_STATE_TABLE_BASE(i) +
-					PSM_ENABLE_STATE_OFFSET);
+		state_table_regs->enable_state = lpm_read_32(
+			gxp, lpm_psm_offset + PSM_STATE_TABLE_BASE(i) +
+				     PSM_ENABLE_STATE_OFFSET);
 	}
 
 	/* Get DMEM registers */
 	for (i = 0; i < PSM_DATA_COUNT; i++) {
-		offset = PSM_DMEM_BASE(i) + PSM_DATA_OFFSET;
-		psm_regs->data[i] = lpm_read_32_psm(gxp, psm, offset);
+		offset = PSM_DMEM_BASE(i) + PSM_DATA_OFFSET + lpm_psm_offset;
+		psm_regs->data[i] = lpm_read_32(gxp, offset);
 	}
 
-	psm_regs->cfg = lpm_read_32_psm(gxp, psm, PSM_CFG_OFFSET);
-	psm_regs->status = lpm_read_32_psm(gxp, psm, PSM_STATUS_OFFSET);
+	psm_regs->cfg = lpm_read_32(gxp, lpm_psm_offset + PSM_CFG_OFFSET);
+	psm_regs->status = lpm_read_32(gxp, lpm_psm_offset + PSM_STATUS_OFFSET);
 
 	/* Get Debug CSR registers */
-	psm_regs->debug_cfg = lpm_read_32_psm(gxp, psm, PSM_DEBUG_CFG_OFFSET);
-	psm_regs->break_addr = lpm_read_32_psm(gxp, psm, PSM_BREAK_ADDR_OFFSET);
-	psm_regs->gpin_lo_rd = lpm_read_32_psm(gxp, psm, PSM_GPIN_LO_RD_OFFSET);
-	psm_regs->gpin_hi_rd = lpm_read_32_psm(gxp, psm, PSM_GPIN_HI_RD_OFFSET);
+	psm_regs->debug_cfg =
+		lpm_read_32(gxp, lpm_psm_offset + PSM_DEBUG_CFG_OFFSET);
+	psm_regs->break_addr =
+		lpm_read_32(gxp, lpm_psm_offset + PSM_BREAK_ADDR_OFFSET);
+	psm_regs->gpin_lo_rd =
+		lpm_read_32(gxp, lpm_psm_offset + PSM_GPIN_LO_RD_OFFSET);
+	psm_regs->gpin_hi_rd =
+		lpm_read_32(gxp, lpm_psm_offset + PSM_GPIN_HI_RD_OFFSET);
 	psm_regs->gpout_lo_rd =
-		lpm_read_32_psm(gxp, psm, PSM_GPOUT_LO_RD_OFFSET);
+		lpm_read_32(gxp, lpm_psm_offset + PSM_GPOUT_LO_RD_OFFSET);
 	psm_regs->gpout_hi_rd =
-		lpm_read_32_psm(gxp, psm, PSM_GPOUT_HI_RD_OFFSET);
+		lpm_read_32(gxp, lpm_psm_offset + PSM_GPOUT_HI_RD_OFFSET);
 	psm_regs->debug_status =
-		lpm_read_32_psm(gxp, psm, PSM_DEBUG_STATUS_OFFSET);
+		lpm_read_32(gxp, lpm_psm_offset + PSM_DEBUG_STATUS_OFFSET);
 }
 
-static void
-gxp_get_lpm_registers(struct gxp_dev *gxp, struct gxp_seg_header *seg_header,
-		      struct gxp_lpm_registers *lpm_regs)
+static void gxp_get_lpm_registers(struct gxp_dev *gxp,
+				  struct gxp_seg_header *seg_header,
+				  struct gxp_lpm_registers *lpm_regs)
 {
 	int i;
 	uint offset;
@@ -266,15 +284,13 @@ static int gxp_get_common_dump(struct gxp_dev *gxp)
 	int ret;
 
 	/* Power on BLK_AUR to read the common registers */
-	ret = gxp_wakelock_acquire(gxp);
+	ret = gcip_pm_get(gxp->power_mgr->pm);
 	if (ret) {
 		dev_err(gxp->dev,
 			"Failed to acquire wakelock for getting common dump\n");
 		return ret;
 	}
-	gxp_pm_update_requested_power_states(gxp, AUR_OFF, true, AUR_UUD, false,
-					     AUR_MEM_UNDEFINED,
-					     AUR_MEM_UNDEFINED);
+	gxp_pm_update_requested_power_states(gxp, off_states, uud_states);
 
 	gxp_get_common_registers(gxp,
 				 &common_seg_header[GXP_COMMON_REGISTERS_IDX],
@@ -282,10 +298,8 @@ static int gxp_get_common_dump(struct gxp_dev *gxp)
 	gxp_get_lpm_registers(gxp, &common_seg_header[GXP_LPM_REGISTERS_IDX],
 			      &common_dump_data->lpm_regs);
 
-	gxp_wakelock_release(gxp);
-	gxp_pm_update_requested_power_states(gxp, AUR_UUD, false, AUR_OFF, true,
-					     AUR_MEM_UNDEFINED,
-					     AUR_MEM_UNDEFINED);
+	gcip_pm_put(gxp->power_mgr->pm);
+	gxp_pm_update_requested_power_states(gxp, uud_states, off_states);
 
 	dev_dbg(gxp->dev, "Segment Header for Common Segment\n");
 	dev_dbg(gxp->dev, "Name: %s, Size: 0x%0x bytes, Valid :%0x\n",
@@ -297,7 +311,7 @@ static int gxp_get_common_dump(struct gxp_dev *gxp)
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
+#if HAS_COREDUMP
 static void gxp_send_to_sscd(struct gxp_dev *gxp, void *segs, int seg_cnt,
 			     const char *info)
 {
@@ -349,26 +363,20 @@ static int gxp_add_user_buffer_to_segments(struct gxp_dev *gxp,
  * Caller must have locked `gxp->vd_semaphore` for reading.
  */
 static void gxp_user_buffers_vunmap(struct gxp_dev *gxp,
+				    struct gxp_virtual_device *vd,
 				    struct gxp_core_header *core_header)
 {
-	struct gxp_virtual_device *vd;
 	struct gxp_user_buffer user_buf;
 	int i;
 	struct gxp_mapping *mapping;
 
-	lockdep_assert_held(&gxp->vd_semaphore);
-
-	/*
-	 * TODO (b/234172464): When implementing per-core debug dump locks,
-	 * down_read(&gxp->vd_semaphore) must be re-added before accessing
-	 * gxp->core_to_vd[], and up_read(&gxp->vd_semaphore) must be re-added
-	 * after.
-	 */
-	vd = gxp->core_to_vd[core_header->core_id];
-	if (!vd) {
-		dev_err(gxp->dev, "Virtual device is not available for vunmap\n");
+	if (!vd || vd->state == GXP_VD_RELEASED) {
+		dev_err(gxp->dev,
+			"Virtual device is not available for vunmap\n");
 		return;
 	}
+
+	lockdep_assert_held(&vd->debug_dump_lock);
 
 	for (i = 0; i < GXP_NUM_BUFFER_MAPPINGS; i++) {
 		user_buf = core_header->user_bufs[i];
@@ -393,29 +401,22 @@ static void gxp_user_buffers_vunmap(struct gxp_dev *gxp,
  * Caller must have locked `gxp->vd_semaphore` for reading.
  */
 static int gxp_user_buffers_vmap(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd,
 				 struct gxp_core_header *core_header,
 				 void *user_buf_vaddrs[])
 {
-	struct gxp_virtual_device *vd;
 	struct gxp_user_buffer *user_buf;
 	int i, cnt = 0;
 	dma_addr_t daddr;
 	struct gxp_mapping *mapping;
 	void *vaddr;
 
-	lockdep_assert_held(&gxp->vd_semaphore);
-
-	/*
-	 * TODO (b/234172464): When implementing per-core debug dump locks,
-	 * down_read(&gxp->vd_semaphore) must be re-added before accessing
-	 * gxp->core_to_vd[], and up_read(&gxp->vd_semaphore) must be re-added
-	 * after.
-	 */
-	vd = gxp->core_to_vd[core_header->core_id];
-	if (!vd) {
+	if (!vd || vd->state == GXP_VD_RELEASED) {
 		dev_err(gxp->dev, "Virtual device is not available for vmap\n");
 		goto out;
 	}
+
+	lockdep_assert_held(&vd->debug_dump_lock);
 
 	for (i = 0; i < GXP_NUM_BUFFER_MAPPINGS; i++) {
 		user_buf = &core_header->user_bufs[i];
@@ -441,7 +442,7 @@ static int gxp_user_buffers_vmap(struct gxp_dev *gxp,
 		gxp_mapping_put(mapping);
 
 		if (IS_ERR(vaddr)) {
-			gxp_user_buffers_vunmap(gxp, core_header);
+			gxp_user_buffers_vunmap(gxp, vd, core_header);
 			return 0;
 		}
 
@@ -453,7 +454,7 @@ static int gxp_user_buffers_vmap(struct gxp_dev *gxp,
 		/* Check that the entire user buffer is mapped */
 		if ((user_buf_vaddrs[i] + user_buf->size) >
 		    (vaddr + mapping->size)) {
-			gxp_user_buffers_vunmap(gxp, core_header);
+			gxp_user_buffers_vunmap(gxp, vd, core_header);
 			return 0;
 		}
 
@@ -463,9 +464,64 @@ static int gxp_user_buffers_vmap(struct gxp_dev *gxp,
 out:
 	return cnt;
 }
-#endif
 
-static void gxp_invalidate_segments(struct gxp_dev *gxp, uint32_t core_id)
+/**
+ * gxp_map_fw_rw_section() - Maps the fw rw section address and size to be
+ *                           sent to sscd module for taking the dump.
+ * @gxp: The GXP device.
+ * @vd: vd of the crashed client.
+ * @core_id: physical core_id of crashed core.
+ * @seg_idx: Pointer to a index that is keeping track of
+ *           gxp->debug_dump_mgr->segs[] array.
+ *
+ * This function parses the ns_regions of the given vd to find
+ * fw_rw_section details.
+ *
+ * Return:
+ * * 0 - Successfully mapped fw_rw_section data.
+ * * -EOPNOTSUPP - Operation not supported for invalid image config.
+ * * -ENXIO - No IOVA found for the fw_rw_section.
+ */
+static int gxp_map_fw_rw_section(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd,
+				 uint32_t core_id, int *seg_idx)
+{
+	size_t idx;
+	struct sg_table *sgt;
+	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
+	dma_addr_t fw_rw_section_daddr = CORE_FIRMWARE_RW_ADDR(core_id);
+	const size_t n_reg = ARRAY_SIZE(vd->ns_regions);
+
+	if (!gxp_fw_data_use_per_vd_config(vd)) {
+		dev_err(gxp->dev, "Unsupported Image config version = %d.",
+			gxp->fw_loader_mgr->core_img_cfg.config_version);
+		return -EOPNOTSUPP;
+	}
+
+	for (idx = 0; idx < n_reg; idx++) {
+		sgt = vd->ns_regions[idx].sgt;
+		if (!sgt)
+			break;
+
+		if (fw_rw_section_daddr != vd->ns_regions[idx].daddr)
+			continue;
+
+		mgr->segs[core_id][*seg_idx].addr =
+			gcip_noncontiguous_sgt_to_mem(sgt);
+		mgr->segs[core_id][*seg_idx].size = gcip_ns_config_to_size(
+			gxp->fw_loader_mgr->core_img_cfg.ns_iommu_mappings[idx]);
+		*seg_idx += 1;
+		return 0;
+	}
+	dev_err(gxp->dev,
+		"fw_rw_section mapping for core %u at iova 0x%llx does not exist",
+		core_id, fw_rw_section_daddr);
+	return -ENXIO;
+}
+
+#endif /* HAS_COREDUMP */
+
+void gxp_debug_dump_invalidate_segments(struct gxp_dev *gxp, uint32_t core_id)
 {
 	int i;
 	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
@@ -504,7 +560,9 @@ static void gxp_invalidate_segments(struct gxp_dev *gxp, uint32_t core_id)
  * Caller must make sure that gxp->debug_dump_mgr->common_dump and
  * gxp->debug_dump_mgr->core_dump are not NULL.
  */
-static int gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
+static int gxp_handle_debug_dump(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd,
+				 uint32_t core_id)
 {
 	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
 	struct gxp_core_dump *core_dump = mgr->core_dump;
@@ -512,7 +570,7 @@ static int gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
 		&core_dump->core_dump_header[core_id];
 	struct gxp_core_header *core_header = &core_dump_header->core_header;
 	int ret = 0;
-#if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
+#if HAS_COREDUMP
 	struct gxp_common_dump *common_dump = mgr->common_dump;
 	int i;
 	int seg_idx = 0;
@@ -520,7 +578,7 @@ static int gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
 	char sscd_msg[SSCD_MSG_LENGTH];
 	void *user_buf_vaddrs[GXP_NUM_BUFFER_MAPPINGS];
 	int user_buf_cnt;
-#endif
+#endif /* HAS_COREDUMP */
 
 	/* Core */
 	if (!core_header->dump_available) {
@@ -529,7 +587,7 @@ static int gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
 		goto out;
 	}
 
-#if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
+#if HAS_COREDUMP
 	/* Common */
 	data_addr = &common_dump->common_dump_data.common_regs;
 	for (i = 0; i < GXP_NUM_COMMON_SEGMENTS; i++) {
@@ -553,9 +611,9 @@ static int gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
 	mgr->segs[core_id][seg_idx].size = sizeof(struct gxp_core_header);
 	seg_idx++;
 
-	data_addr = &core_dump->dump_data[core_id *
-					  core_header->core_dump_size /
-					  sizeof(u32)];
+	data_addr =
+		&core_dump->dump_data[core_id * core_header->core_dump_size /
+				      sizeof(u32)];
 
 	for (i = 0; i < GXP_NUM_CORE_SEGMENTS - 1; i++) {
 		if (seg_idx >= GXP_NUM_SEGMENTS_PER_CORE) {
@@ -578,16 +636,23 @@ static int gxp_handle_debug_dump(struct gxp_dev *gxp, uint32_t core_id)
 		ret = -EFAULT;
 		goto out_efault;
 	}
+	/* fw ro section */
 	mgr->segs[core_id][seg_idx].addr = gxp->fwbufs[core_id].vaddr;
-	mgr->segs[core_id][seg_idx].size = gxp->fwbufs[core_id].size;
+	mgr->segs[core_id][seg_idx].size = vd->fw_ro_size;
 	seg_idx++;
 
+	/* fw rw section */
+	ret = gxp_map_fw_rw_section(gxp, vd, core_id, &seg_idx);
+	if (ret)
+		goto out;
+
 	/* User Buffers */
-	user_buf_cnt = gxp_user_buffers_vmap(gxp, core_header, user_buf_vaddrs);
+	user_buf_cnt =
+		gxp_user_buffers_vmap(gxp, vd, core_header, user_buf_vaddrs);
 	if (user_buf_cnt > 0) {
 		if (gxp_add_user_buffer_to_segments(gxp, core_header, core_id,
 						    seg_idx, user_buf_vaddrs)) {
-			gxp_user_buffers_vunmap(gxp, core_header);
+			gxp_user_buffers_vunmap(gxp, vd, core_header);
 			ret = -EFAULT;
 			goto out_efault;
 		}
@@ -605,19 +670,19 @@ out_efault:
 		gxp_send_to_sscd(gxp, mgr->segs[core_id],
 				 seg_idx + user_buf_cnt, sscd_msg);
 
-		gxp_user_buffers_vunmap(gxp, core_header);
+		gxp_user_buffers_vunmap(gxp, vd, core_header);
 	}
-#endif
+#endif /* HAS_COREDUMP */
 
 out:
-	gxp_invalidate_segments(gxp, core_id);
+	gxp_debug_dump_invalidate_segments(gxp, core_id);
 
 	return ret;
 }
 
 static int gxp_init_segments(struct gxp_dev *gxp)
 {
-#if !IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP)
+#if !HAS_COREDUMP
 	return 0;
 #else
 	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
@@ -627,14 +692,16 @@ static int gxp_init_segments(struct gxp_dev *gxp)
 		return -ENOMEM;
 
 	return 0;
-#endif
+#endif /* HAS_COREDUMP */
 }
 
 /*
  * Caller must have locked `gxp->debug_dump_mgr->debug_dump_lock` before calling
  * `gxp_generate_coredump`.
  */
-static int gxp_generate_coredump(struct gxp_dev *gxp, uint32_t core_id)
+static int gxp_generate_coredump(struct gxp_dev *gxp,
+				 struct gxp_virtual_device *vd,
+				 uint32_t core_id)
 {
 	int ret = 0;
 
@@ -650,7 +717,7 @@ static int gxp_generate_coredump(struct gxp_dev *gxp, uint32_t core_id)
 	if (ret)
 		goto out;
 
-	ret = gxp_handle_debug_dump(gxp, core_id);
+	ret = gxp_handle_debug_dump(gxp, vd, core_id);
 	if (ret)
 		goto out;
 
@@ -660,42 +727,19 @@ out:
 	return ret;
 }
 
-static void gxp_debug_dump_process_dump(struct work_struct *work)
+static void gxp_generate_debug_dump(struct gxp_dev *gxp, uint core_id,
+				    struct gxp_virtual_device *vd)
 {
-	struct gxp_debug_dump_work *debug_dump_work =
-		container_of(work, struct gxp_debug_dump_work, work);
-
-	uint core_id = debug_dump_work->core_id;
-	struct gxp_dev *gxp = debug_dump_work->gxp;
-	u32 boot_mode;
-	bool gxp_generate_coredump_called = false;
-
+	bool gxp_generate_coredump_called = true;
 	mutex_lock(&gxp->debug_dump_mgr->debug_dump_lock);
 
-	/*
-	 * Lock the VD semaphore to ensure no suspend/resume/start/stop requests
-	 * can be made on core `core_id` while generating debug dump.
-	 * However, since VD semaphore is used by other VDs as well, it can
-	 * potentially block device creation and destruction for other cores.
-	 * TODO (b/234172464): Implement per-core debug dump locks and
-	 * lock/unlock vd_semaphore before/after accessing gxp->core_to_vd[].
-	 */
-	down_read(&gxp->vd_semaphore);
-
-	boot_mode = gxp_firmware_get_boot_mode(gxp, core_id);
-
-	if (gxp_is_fw_running(gxp, core_id) &&
-	    (boot_mode == GXP_BOOT_MODE_STATUS_COLD_BOOT_COMPLETED ||
-	     boot_mode == GXP_BOOT_MODE_STATUS_RESUME_COMPLETED)) {
-		gxp_generate_coredump_called = true;
-		if (gxp_generate_coredump(gxp, core_id))
-			dev_err(gxp->dev, "Failed to generate coredump\n");
+	if (gxp_generate_coredump(gxp, vd, core_id)) {
+		gxp_generate_coredump_called = false;
+		dev_err(gxp->dev, "Failed to generate the coredump.\n");
 	}
 
 	/* Invalidate segments to prepare for the next debug dump trigger */
-	gxp_invalidate_segments(gxp, core_id);
-
-	up_read(&gxp->vd_semaphore);
+	gxp_debug_dump_invalidate_segments(gxp, core_id);
 
 	/*
 	 * This delay is needed to ensure there's sufficient time
@@ -707,6 +751,65 @@ static void gxp_debug_dump_process_dump(struct work_struct *work)
 		msleep(1000);
 
 	mutex_unlock(&gxp->debug_dump_mgr->debug_dump_lock);
+}
+
+static void gxp_debug_dump_process_dump_direct_mode(struct work_struct *work)
+{
+	struct gxp_debug_dump_work *debug_dump_work =
+		container_of(work, struct gxp_debug_dump_work, work);
+	uint core_id = debug_dump_work->core_id;
+	struct gxp_dev *gxp = debug_dump_work->gxp;
+	struct gxp_virtual_device *vd = NULL;
+
+	down_read(&gxp->vd_semaphore);
+	if (gxp->core_to_vd[core_id]) {
+		vd = gxp_vd_get(gxp->core_to_vd[core_id]);
+	} else {
+		dev_err(gxp->dev, "debug dump failed for null vd on core %d.",
+			core_id);
+		up_read(&gxp->vd_semaphore);
+		return;
+	}
+	up_read(&gxp->vd_semaphore);
+
+	/*
+	 * Hold @vd->debug_dump_lock instead of @gxp->vd_semaphore to prevent changing the state
+	 * of @vd while generating a debug dump. This will help not to block other virtual devices
+	 * proceeding their jobs.
+	 */
+	mutex_lock(&vd->debug_dump_lock);
+
+	gxp_generate_debug_dump(gxp, core_id, vd);
+
+	mutex_unlock(&vd->debug_dump_lock);
+	gxp_vd_put(vd);
+}
+
+int gxp_debug_dump_process_dump_mcu_mode(struct gxp_dev *gxp, uint core_list,
+					 struct gxp_virtual_device *crashed_vd)
+{
+	uint core;
+	struct gxp_core_dump_header *core_dump_header;
+	struct gxp_debug_dump_manager *mgr = gxp->debug_dump_mgr;
+
+	lockdep_assert_held(&crashed_vd->debug_dump_lock);
+
+	if (crashed_vd->state != GXP_VD_UNAVAILABLE) {
+		dev_dbg(gxp->dev, "Invalid vd state=%u for processing dumps.\n",
+			crashed_vd->state);
+		return -EINVAL;
+	}
+
+	for (core = 0; core < GXP_NUM_CORES; core++) {
+		if (!(BIT(core) & core_list))
+			continue;
+		core_dump_header = &mgr->core_dump->core_dump_header[core];
+		/* Check if dump has been generated by core firmware */
+		if (core_dump_header &&
+		    core_dump_header->core_header.dump_available == 1)
+			gxp_generate_debug_dump(gxp, core, crashed_vd);
+	}
+	return 0;
 }
 
 struct work_struct *gxp_debug_dump_get_notification_handler(struct gxp_dev *gxp,
@@ -730,7 +833,7 @@ struct work_struct *gxp_debug_dump_get_notification_handler(struct gxp_dev *gxp,
 int gxp_debug_dump_init(struct gxp_dev *gxp, void *sscd_dev, void *sscd_pdata)
 {
 	struct gxp_debug_dump_manager *mgr;
-	int core;
+	int core, ret;
 
 	/* Don't initialize the debug dump subsystem unless it's enabled. */
 	if (!gxp_debug_dump_enable)
@@ -742,12 +845,11 @@ int gxp_debug_dump_init(struct gxp_dev *gxp, void *sscd_dev, void *sscd_pdata)
 	gxp->debug_dump_mgr = mgr;
 	mgr->gxp = gxp;
 
-	mgr->buf.vaddr =
-		gxp_dma_alloc_coherent(gxp, NULL, 0, DEBUG_DUMP_MEMORY_SIZE,
-				       &mgr->buf.daddr, GFP_KERNEL, 0);
-	if (!mgr->buf.vaddr) {
+	ret = gxp_dma_alloc_coherent_buf(gxp, NULL, DEBUG_DUMP_MEMORY_SIZE,
+					 GFP_KERNEL, 0, &mgr->buf);
+	if (ret) {
 		dev_err(gxp->dev, "Failed to allocate memory for debug dump\n");
-		return -ENODEV;
+		return ret;
 	}
 	mgr->buf.size = DEBUG_DUMP_MEMORY_SIZE;
 
@@ -756,11 +858,11 @@ int gxp_debug_dump_init(struct gxp_dev *gxp, void *sscd_dev, void *sscd_pdata)
 	gxp_init_segments(gxp);
 
 	for (core = 0; core < GXP_NUM_CORES; core++) {
-		gxp_invalidate_segments(gxp, core);
+		gxp_debug_dump_invalidate_segments(gxp, core);
 		mgr->debug_dump_works[core].gxp = gxp;
 		mgr->debug_dump_works[core].core_id = core;
 		INIT_WORK(&mgr->debug_dump_works[core].work,
-			  gxp_debug_dump_process_dump);
+			  gxp_debug_dump_process_dump_direct_mode);
 	}
 
 	/* No need for a DMA handle since the carveout is coherent */
@@ -782,8 +884,7 @@ void gxp_debug_dump_exit(struct gxp_dev *gxp)
 	}
 
 	kfree(gxp->debug_dump_mgr->common_dump);
-	gxp_dma_free_coherent(gxp, NULL, 0, DEBUG_DUMP_MEMORY_SIZE,
-			      mgr->buf.vaddr, mgr->buf.daddr);
+	gxp_dma_free_coherent_buf(gxp, NULL, &mgr->buf);
 
 	mutex_destroy(&mgr->debug_dump_lock);
 	devm_kfree(mgr->gxp->dev, mgr);

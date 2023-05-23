@@ -11,19 +11,98 @@
  * headers or data structures.
  *
  */
+
 #ifndef __GXP_HOST_DEVICE_STRUCTURES_H__
 #define __GXP_HOST_DEVICE_STRUCTURES_H__
 
 #define MAX_NUM_CORES 4
-#define NUM_SYSTEM_SEMAPHORES 64
 
-/* Bit masks for the status fields in the telemetry structures. */
-/* The telemetry buffers have been setup by the host. */
-#define GXP_TELEMETRY_HOST_STATUS_ENABLED (1 << 0)
-/* The telemetry buffers are being used by the device. */
-#define GXP_TELEMETRY_DEVICE_STATUS_ENABLED (1 << 0)
+/* The number of physical doorbells and sync barriers allocated to each VD */
+#define GXP_NUM_DOORBELLS_PER_VD 7
+#define GXP_NUM_SYNC_BARRIERS_PER_VD 4
+
+/* The first allowed doorbell and sync barrier to be used for VDs' usage */
+#define GXP_DOORBELLS_START 4 /* The first 4 are used for boot */
+#define GXP_SYNC_BARRIERS_START 1 /* The first 1 is used for UART */
+
+/* Definitions for host->device boot mode requests */
+/*
+ * No boot action is needed. This is a valid mode once a core is running.
+ * However, it's an invalid state when a FW is powering on. The DSP core will
+ * write it to the boot mode register once it starts a transition.
+ * This is helpful in case the core reboots/crashes while performing the
+ * transition so it doesn't get stuck in a boot loop.
+ */
+#define GXP_BOOT_MODE_NONE 0
+
+/*
+ * Request that the core performs a normal cold boot on the next power-on event.
+ * This does not actually wake the core up, but is required before powering the
+ * core up if cold boot is desired.
+ * Core power-on could be performed using any wake-up source like the doorbells.
+ * Upon success, the boot status should be GXP_BOOT_STATUS_ACTIVE.
+ */
+#define GXP_BOOT_MODE_COLD_BOOT 1
+
+/*
+ * Request that the core suspends on the next suspend signal arrival. This does
+ * not trigger a suspend operation. A subsequent mailbox command or notification
+ * is needed to trigger the actual transition. Upon success, the boot status
+ * should be GXP_BOOT_STATUS_SUSPENDED.
+ */
+#define GXP_BOOT_MODE_SUSPEND 2
+
+/*
+ * Request that the core to preempt the active workload on the next suspend
+ * signal arrival.Upon success, the boot status should be
+ * GXP_BOOT_STATUS_SUSPENDED.
+ */
+#define GXP_BOOT_MODE_PREEMPT 3
+
+/*
+ * Request the core resumes on the next power on-event. This does not trigger a
+ * resume operation, but is required before powering the core up if warm
+ * boot/resume is desired.
+ * Core power-on could be performed using any wake-up source like direct LPM
+ * transition into PS0. Upon success, the boot status should be
+ * GXP_BOOT_STATUS_ACTIVE
+ */
+#define GXP_BOOT_MODE_RESUME 4
+
+/*
+ * Request the core shutdown. A subsequent mailbox command or notification
+ * is needed to trigger the actual transition. Upon success, the boot status
+ * should be GXP_BOOT_STATUS_OFF.
+ */
+#define GXP_BOOT_MODE_SHUTDOWN 5
+
+/* Definitions for host->device boot status */
+/* Initial status */
+#define GXP_BOOT_STATUS_NONE 0
+
+/* Final status */
+#define GXP_BOOT_STATUS_ACTIVE 1
+#define GXP_BOOT_STATUS_SUSPENDED 2
+#define GXP_BOOT_STATUS_OFF 3
+
+/* Transition status */
+#define GXP_BOOT_STATUS_INVALID_MODE 4
+#define GXP_BOOT_STATUS_BOOTING 5
+#define GXP_BOOT_STATUS_BOOTING_FAILED 6
+#define GXP_BOOT_STATUS_SUSPENDING 7
+#define GXP_BOOT_STATUS_SUSPENDING_FAILED 8
+#define GXP_BOOT_STATUS_SUSPENDING_FAILED_ACTIVE_WL 9
+#define GXP_BOOT_STATUS_WAITING_FOR_WORKLOAD 10
+#define GXP_BOOT_STATUS_WAITING_FOR_DMA 11
+#define GXP_BOOT_STATUS_SHUTTING_DOWN 12
+
+/* Bit masks for the status fields in the core telemetry structures. */
+/* The core telemetry buffers have been setup by the host. */
+#define GXP_CORE_TELEMETRY_HOST_STATUS_ENABLED (1 << 0)
+/* The core telemetry buffers are being used by the device. */
+#define GXP_CORE_TELEMETRY_DEVICE_STATUS_ENABLED (1 << 0)
 /* There was an attempt to use the buffers but their content was invalid. */
-#define GXP_TELEMETRY_DEVICE_STATUS_SANITY_CHECK_FAILED (1 << 1)
+#define GXP_CORE_TELEMETRY_DEVICE_STATUS_SANITY_CHECK_FAILED (1 << 1)
 
 /* Definitions for host->device boot mode requests */
 /*
@@ -69,81 +148,21 @@
 /* Invalid boot mode request code */
 #define GXP_BOOT_MODE_STATUS_INVALID_MODE               10
 
-/* A structure describing the state of the doorbells on the system. */
-struct gxp_doorbells_descriptor {
-	/* The app this descriptor belongs to. */
-	uint32_t application_id;
-	/* The physical ID of the sync barrier protecting this region. */
-	uint32_t protection_barrier;
-	/* The number of doorbells described in this region. */
-	uint32_t num_items;
-	/* The list of doorbells available for usage. */
-	struct dooorbell_metadata_t {
-		/*
-		 * The number of users using this doorbell. 0 when it's
-		 * available.
-		 */
-		uint32_t users_count;
-		/* The 0-based index of the doorbell described by this entry. */
-		uint32_t hw_doorbell_idx;
-	} doorbells[];
-};
-
-/* A structure describing the state of the sync barriers on the system. */
-struct gxp_sync_barriers_descriptor {
-	/* The app this descriptor belongs to. */
-	uint32_t application_id;
-	/* The physical ID of the sync barrier protecting this region. */
-	uint32_t protection_barrier;
-	/* The number of sync barriers described in this region. */
-	uint32_t num_items;
-	/* The list of sync barriers available for usage. */
-	struct sync_barrier_metadata_t {
-		/*
-		 * The number of users using this barrier. 0 when it's
-		 * available.
-		 */
-		uint32_t users_count;
-		/*
-		 * The 0-based index of the sync barrier described by this
-		 * entry.
-		 */
-		uint32_t hw_barrier_idx;
-	} barriers[];
-};
-
-/* A structure describing the state of the watchdog on the system. */
-struct gxp_watchdog_descriptor {
-	/* The physical ID of the sync barrier protecting this region. */
-	uint32_t protection_barrier;
-	/*
-	 * The number of timer ticks before the watchdog expires.
-	 * This is in units of 244.14 ns.
-	 */
-	uint32_t target_value;
-	/* A bit mask of the cores expected to tickle the watchdog. */
-	uint32_t participating_cores;
-	/* A bit mask of the cores that have tickled the watchdog. */
-	uint32_t responded_cores;
-	/* A flag indicating whether or not the watchdog has tripped. */
-	uint32_t tripped;
-};
-
 /*
- * A structure describing the telemetry (logging and tracing) parameters and
- * buffers.
+ * A structure describing the core telemetry (logging and tracing) parameters
+ * and buffers.
  */
-struct gxp_telemetry_descriptor {
-	/* A struct for describing the parameters for telemetry buffers  */
-	struct telemetry_descriptor {
+struct gxp_core_telemetry_descriptor {
+	/* A struct for describing the parameters for core telemetry buffers. */
+	struct core_telemetry_descriptor {
 		/*
-		 * The telemetry status from the host's point of view. See the
-		 * top of the file for the appropriate flags.
+		 * The core telemetry status from the host's point of view. See
+		 * the top of the file for the appropriate flags.
 		 */
 		uint32_t host_status;
 		/*
-		 * The telemetry status from the device point of view. See the
-		 * top of the file for the appropriate flags.
+		 * The core telemetry status from the device point of view. See
+		 * the top of the file for the appropriate flags.
 		 */
 		uint32_t device_status;
 		/*
@@ -160,168 +179,177 @@ struct gxp_telemetry_descriptor {
 };
 
 /*
- * A structure describing the state and allocations of the SW-based semaphores
- * on the system.
+ * A structure for describing the state of the job this worker core is part of.
+ * This struct is expected to change per dispatch/context switch/preepmtion as
+ * it describes the HW resources, FW IDs, and other parameters that may change
+ * across job dispatches.
+ * It also establishes a slot used for the various HW resources this VD is
+ * expected to use.
+ * Each FW in a VD is expected to be provided its own copy of this structure
+ * based on the job that it's part of.
  */
-struct gxp_semaphores_descriptor {
-	/* The app this descriptor belongs to. */
-	uint32_t application_id;
-	/* The physical ID of the sync barrier protecting this region. */
-	uint32_t protection_barrier;
-	/*
-	 * An array where each element is dedicated to a core. The element is a
-	 * bit map describing of all the semaphores in the list below that have
-	 * been unlocked but haven't been processed yet by the receiptient core.
-	 */
-	uint64_t woken_pending_semaphores[MAX_NUM_CORES];
-	/*
-	 * A mapping of which doorbells to use as a wakeup signal source per
-	 * core.
-	 */
-	uint32_t wakeup_doorbells[MAX_NUM_CORES];
-	/* The number of items described in this region. */
-	uint32_t num_items;
-	/* The list of semaphores available for usage. */
-	struct semaphore_metadata {
-		/*
-		 * The number of users using this semaphore. 0 when it's for
-		 * creation.
-		 * Note: this is not the count value of the semaphore, but just
-		 * an indication if this slot is available.
-		 */
-		uint32_t users_count;
-		/*
-		 * This is the semaphore count. Cores will block when they call
-		 * 'Wait()' while this count is 0.
-		 */
-		uint32_t count;
-		/*
-		 * A bit map of 'NUM_DSP_CORES' bits indicating which cores are
-		 * currently waiting on this semaphore to become available.
-		 */
-		uint32_t waiters;
-	} semaphores[NUM_SYSTEM_SEMAPHORES];
-};
+struct gxp_job_descriptor {
+	/* The number of workers participating in this job. */
+	uint32_t workers_count;
 
-/* A basic unidirectional queue. */
-struct gxp_queue_info {
-	/* A header describing the queue and its state. */
-	struct queue_header {
-		/* A device-side pointer of the storage managed by this queue */
-		uint32_t storage;
-		/* The index to the head of the queue. */
-		uint32_t head_idx;
-		/* The index to the tail of the queue. */
-		uint32_t tail_idx;
-		/* The size of an element stored this queue. */
-		uint32_t element_size;
-		/* The number of elements that can be stored in this queue. */
-		uint32_t elements_count;
-	} header;
-	/* The semaphore ID controlling exclusive access to this core. */
-	uint32_t access_sem_id;
 	/*
-	 * The ID for the semaphore containing the number of unprocessed items
-	 * pushed to this queue.
+	 * A mapping between a worker ID and the FW ID handling it. The FW ID
+	 * used for handling worker 'w' is defined in worker_to_fw[w].
 	 */
-	uint32_t posted_slots_sem_id;
-	/*
-	 * The ID for the semaphore containing the number of free slots
-	 * available to store data in this queue.
-	 */
-	uint32_t free_slots_sem_id;
-};
+	int32_t worker_to_fw[MAX_NUM_CORES];
 
-/* A struct describing a single core's set of incoming queues. */
-struct gxp_core_info {
 	/*
-	 * The metadata for the queue holding incoming commands from other
-	 * cores.
+	 * A slot ID between 0 and MAX_NUM_CORES (exclusive) that indicates
+	 * which block of HW resources this VD is expected to use. All system
+	 * HW resources (such as doorbells, sync barriers, etc) are split across
+	 * the slots evenly; usually starting at a specific physical ID and
+	 * spanning a number consecutive instances. The start ID for each HW
+	 * resource category is defined in GXP_<resource_name>_START; and the
+	 * number of resources alloted to each slot is defined in
+	 * GXP_NUM_<resource_name>_PER_VD.
 	 */
-	struct gxp_queue_info incoming_commands_queue;
-	/*
-	 * The metadata for the queue holding incoming responses from other
-	 * cores.
-	 */
-	struct gxp_queue_info incoming_responses_queue;
-};
-
-/* A structure describing all the cores' per-core metadata. */
-struct gxp_cores_descriptor {
-	/* The number of cores described in this descriptor. */
-	uint32_t num_items;
-	/* The descriptors for each core. */
-	struct gxp_core_info cores[];
+	uint32_t hardware_resources_slot;
 };
 
 /*
- * The top level descriptor describing memory regions used to access system-wide
- * structures and resources.
+ * A per-FW control structure used to communicate between the host (MCU or
+ * kernel) and the DSP core. The region is expected to be hosted in uncached
+ * memory.
  */
-struct gxp_system_descriptor {
-	/* A device address for the application data descriptor. */
-	uint32_t app_descriptor_dev_addr[MAX_NUM_CORES];
-	/* A device address for the watchdog descriptor. */
-	uint32_t watchdog_dev_addr;
-	/* A device address for the telemetry descriptor */
-	uint32_t telemetry_dev_addr;
-	/* A device address for the common debug dump region */
-	uint32_t debug_dump_dev_addr;
+struct gxp_host_control_region {
+	/*
+	 * Written to by the FW to indicate to the host that the core is
+	 * alive.
+	 */
+	uint32_t core_alive_magic;
+
+	/*
+	 * Written to by the FW to indicate to the host that the core can read
+	 * TOP registers.
+	 */
+	uint32_t top_access_ok;
+
+	/*
+	 * Written to by the host to specify the request FW boot mode. See the
+	 * GXP_BOOT_MODE_* definitions for valid values. Always set by the FW to
+	 * GXP_BOOT_MODE_NONE once the requested boot mode transition is
+	 * completed.
+	 */
+	uint32_t boot_mode;
+
+	/*
+	 * Written to by the FW to indicate the boot status. See
+	 * GXP_BOOT_STATUS_* definitions for valid values.
+	 */
+	uint32_t boot_status;
+
+	/* Reserved fields for future expansion */
+	uint32_t reserved_boot[12];
+
+	/* To be used to communicate statistics for timing events during boot */
+	uint32_t timing_entries[16];
+
+	/* To be used to communicate crash events in case of failures */
+	uint32_t valid_crash_info;
+	uint32_t crash_exccause;
+	uint32_t crash_excvaddr;
+	uint32_t crash_epc1;
+	uint32_t reserved_crash_info[12];
+
+	/* Reserved for more categories */
+	uint32_t reserved[16];
+
+	/*
+	 * The per-core job descriptor. This struct will be inspected by the FW
+	 * at the beginning of every dispatch.
+	 */
+	struct gxp_job_descriptor job_descriptor;
 };
 
-/* A structure describing the metadata belonging to a specific application. */
-struct gxp_application_descriptor {
+/*
+ * A structure describing the telemetry (logging and tracing) parameters and
+ * buffers; this describes R/O aspects of the telemetry buffers.
+ */
+struct gxp_telemetry_descriptor_ro {
+	struct telemetry_descriptor_ro {
+		/*
+		 * The telemetry status from the host's point of view. See the
+		 * top of the file for the appropriate flags.
+		 */
+		uint32_t host_status;
+
+		/*
+		 * The device address for the buffer used for storing events.
+		 * The head and tail indices are described inside the data
+		 * pointed to by `buffer_addr`.
+		 */
+		uint32_t buffer_addr;
+
+		/* The size of the buffer (in bytes) */
+		uint32_t buffer_size;
+	} per_core_loggers[MAX_NUM_CORES], per_core_tracers[MAX_NUM_CORES];
+};
+
+/*
+ * A structure describing the external state of the VD. This structure is read
+ * once by the FW upon the first cold boot and is never checked again.
+ */
+struct gxp_vd_descriptor {
 	/* The ID for this GXP application. */
 	uint32_t application_id;
-	/* The number of cores this application has. */
-	uint16_t core_count;
+
 	/*
-	 * The cores mask; a bit at index `n` indicates that core `n` is part of
-	 * this app.
+	 * Whether or not this VD has been initialized by one of its cores.
+	 * This variable is protected by sync barrier at offset 0. Should be
+	 * initialized by the host to 0.
 	 */
-	uint16_t cores_mask;
-	/* The number of threads allocated for each core. */
-	uint16_t threads_count;
-	/* The size of system memory given to this app. */
-	uint32_t system_memory_size;
-	/* The device-address of the system memory given to this app. */
-	uint32_t system_memory_addr;
-	/* The size of TCM memory allocated per bank for this app. */
-	uint32_t tcm_memory_per_bank;   /* in units of 4 kB */
-	/* A device address for the doorbells descriptor. */
-	uint32_t doorbells_dev_addr;
-	/* A device address for the sync barriers descriptor. */
-	uint32_t sync_barriers_dev_addr;
-	/* A device address for the semaphores descriptor. */
-	uint32_t semaphores_dev_addr;
-	/* A device address for the cores cmd/rsp queues descriptor. */
-	uint32_t cores_info_dev_addr;
+	uint32_t vd_is_initialized;
 };
 
-/* The structure describing a core-to-core command. */
-struct gxp_core_to_core_command {
-	/* The source of port number (the core's virtual ID) of the command. */
-	uint32_t source;
-	/* The command's sequence number. */
-	uint64_t sequence_number;
-	/* The command payload device address. */
-	uint64_t device_address;
-	/* The size of the payload in bytes. */
-	uint32_t size;
-	/* The generic command flags. */
-	uint32_t flags;
+/*
+ * A descriptor for data that is common to the entire system; usually accessed
+ * by physical core. This region is mapped as R/O for all VDs. Should be
+ * writable by the host (MCU/Kernel)
+ */
+struct gxp_system_descriptor_ro {
+	/* A device address for the common debug dump region */
+	uint32_t debug_dump_dev_addr;
+
+	/*
+	 * A R/O descriptor for the telemetry data. Describing buffer
+	 * parameters.
+	 */
+	struct gxp_telemetry_descriptor_ro telemetry_desc;
 };
 
-/* The structure describing a core-to-core response. */
-struct gxp_core_to_core_response {
-	/* The source of port number (the core's virtual ID) of the response. */
-	uint32_t source;
-	/* The response's sequence number. */
-	uint64_t sequence_number;
-	/* The response error code (if any). */
-	uint16_t error_code;
-	/* The response return value (filled-in by the user). */
-	int32_t cmd_retval;
+/*
+ * A structure describing the telemetry (logging and tracing) parameters; this
+ * describes R/W aspects of the telemetry system.
+ */
+struct gxp_telemetry_descriptor_rw {
+	/* A struct for describing R/W status parameters of the buffer  */
+	struct telemetry_descriptor_rw {
+		/*
+		 * The telemetry status from the device point of view. See the
+		 * top of the file for the appropriate flags.
+		 */
+		uint32_t device_status;
+
+		/*
+		 * Whether or not this telemetry category has data available
+		 * for the host
+		 */
+		uint32_t data_available;
+	} per_core_loggers[MAX_NUM_CORES], per_core_tracers[MAX_NUM_CORES];
+};
+
+/*
+ * A descriptor for data that is common to the entire system; usually accessed
+ * by physical core. This region is mapped as R/W for all VDs.
+ */
+struct gxp_system_descriptor_rw {
+	/* A R/W descriptor for the telemetry data */
+	struct gxp_telemetry_descriptor_rw telemetry_desc;
 };
 
 #endif /* __GXP_HOST_DEVICE_STRUCTURES_H__ */
